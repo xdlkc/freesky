@@ -224,28 +224,399 @@ enum Ax {
 
   static func rect(of element: AXUIElement) -> CGRect? { frame(element) }
 
-  /// Attempts to scroll `element` into view via `AXScrollToVisible`, falling back to walking up to
-  /// 8 ancestor levels for an `AXScrollArea` supporting `AXScrollToShowDescendant`.
-  static func scrollToVisible(_ element: AXUIElement) -> Bool {
-    AXUIElementSetMessagingTimeout(element, 1.0)
-    if AXUIElementPerformAction(element, "AXScrollToVisible" as CFString) == .success {
+  /// Roles and subroles identifying floating menus, popovers, and sheets that may live outside
+  /// a window's normal AX tree (or inside a compact control whose children are pruned).
+  private static let overlayRoles: Set<String> = ["AXMenu", "AXPopover", "AXSheet"]
+  private static let overlaySubroles: Set<String> = ["AXMenu", "AXPopover"]
+
+  private static func isOverlayElement(_ element: AXUIElement) -> Bool {
+    AXUIElementSetMessagingTimeout(element, 0.4)
+    if let role = copyAttribute(element, "AXRole").value as? String, overlayRoles.contains(role) {
       return true
     }
+    if let subrole = copyAttribute(element, "AXSubrole").value as? String, overlaySubroles.contains(subrole) {
+      return true
+    }
+    return false
+  }
+
+  private static func isVisibleOverlay(_ element: AXUIElement) -> Bool {
+    if let f = frame(element), f.width > 0, f.height > 0 { return true }
+    guard (childCount(element) ?? 0) > 0,
+          let sample = children(element, offset: 0, limit: 6).fetched
+    else { return false }
+    return sample.contains { child in
+      guard let f = frame(child) else { return false }
+      return f.width > 0 && f.height > 0
+    }
+  }
+
+  /// Discovers currently open `AXMenu`, `AXPopover`, and `AXSheet` roots owned by `appElement`
+  /// that are not already direct non-menu children of `window`, deduplicated by `CFEqual`.
+  static func openMenuAndPopoverElements(of appElement: AXUIElement, window: AXUIElement?) -> [AXUIElement] {
+    AXUIElementSetMessagingTimeout(appElement, 0.5)
+    var found: [AXUIElement] = []
+    let windowDirectChildren: [AXUIElement] = window.flatMap { children($0, offset: 0, limit: 64).fetched } ?? []
+
+    func isDirectNonMenuChildOfWindow(_ candidate: AXUIElement) -> Bool {
+      guard window != nil else { return false }
+      let role = copyAttribute(candidate, "AXRole").value as? String
+      if role == "AXMenu" { return false }
+      return windowDirectChildren.contains { CFEqual($0, candidate) }
+    }
+
+    func appendUnique(_ candidate: AXUIElement) {
+      if let window, CFEqual(candidate, window) { return }
+      if isDirectNonMenuChildOfWindow(candidate) { return }
+      if found.contains(where: { CFEqual($0, candidate) }) { return }
+      found.append(candidate)
+    }
+
+    // 1. Walk up from AXFocusedUIElement to catch open popup menus, context menus, sheets, and popovers.
+    if let focused = elementOf(copyAttribute(appElement, "AXFocusedUIElement").value) {
+      var current: AXUIElement? = focused
+      var outermostOverlay: AXUIElement?
+      var steps = 0
+      while let el = current, steps < 24 {
+        steps += 1
+        AXUIElementSetMessagingTimeout(el, 0.3)
+        let role = copyAttribute(el, "AXRole").value as? String
+        let subrole = copyAttribute(el, "AXSubrole").value as? String
+        if role == "AXApplication" || role == "AXMenuBar" { break }
+        let matches = (role.map { overlayRoles.contains($0) } == true)
+          || (subrole.map { overlaySubroles.contains($0) } == true)
+        if matches {
+          outermostOverlay = el
+        } else if role == "AXWindow" {
+          break
+        }
+        current = parent(of: el)
+      }
+      if let outermostOverlay, isVisibleOverlay(outermostOverlay) {
+        appendUnique(outermostOverlay)
+      }
+    }
+
+    // 2. Inspect AXWindows for open popover/menu/sheet windows (or non-standard wrapper windows hosting a menu).
+    if let windows = copyAttribute(appElement, "AXWindows").value as? [AXUIElement] {
+      for w in windows.prefix(32) {
+        if let window, CFEqual(w, window) { continue }
+        AXUIElementSetMessagingTimeout(w, 0.3)
+        if isOverlayElement(w), isVisibleOverlay(w) {
+          appendUnique(w)
+          continue
+        }
+        let subrole = copyAttribute(w, "AXSubrole").value as? String
+        if subrole != "AXStandardWindow", let kids = children(w, offset: 0, limit: 8).fetched {
+          for kid in kids where isOverlayElement(kid) && isVisibleOverlay(kid) {
+            appendUnique(kid)
+          }
+        }
+      }
+    }
+
+    // 3. Inspect direct AXChildren of appElement for floating AXMenu / AXPopover / AXSheet roots.
+    if let appChildren = children(appElement, offset: 0, limit: 64).fetched {
+      for child in appChildren {
+        if let window, CFEqual(child, window) { continue }
+        if isOverlayElement(child), isVisibleOverlay(child) {
+          appendUnique(child)
+        }
+      }
+    }
+
+    // 4. Check selected AXMenuBarItem for an open menu bar menu (when app is backgrounded).
+    if let menuBar = elementOf(copyAttribute(appElement, "AXMenuBar").value),
+       let items = children(menuBar, offset: 0, limit: 32).fetched
+    {
+      for item in items {
+        AXUIElementSetMessagingTimeout(item, 0.25)
+        guard flagValue(copyAttribute(item, "AXSelected").value) == true,
+              let menuKids = children(item, offset: 0, limit: 4).fetched
+        else { continue }
+        for menu in menuKids where isOverlayElement(menu) && isVisibleOverlay(menu) {
+          appendUnique(menu)
+        }
+      }
+    }
+
+    return found
+  }
+
+  /// Walks any currently open `AXMenu`, `AXPopover`, or `AXSheet` trees belonging to `appElement`
+  /// with a capped node/time budget so menus and popovers appear in `TextRenderer.render` output.
+  /// Each returned tree carries a negative-prefixed root path (`[-1 - i, ...]`) so it never collides
+  /// with paths from `window` and can be resolved back by `Resolver.resolve`.
+  static func openMenusAndPopovers(of appElement: AXUIElement, window: AXUIElement?, limits: LimitsConfig) -> [AxNode] {
+    let elements = openMenuAndPopoverElements(of: appElement, window: window)
+    guard !elements.isEmpty else { return [] }
+    var capped = limits
+    capped.maxNodes = min(limits.maxNodes, 400)
+    capped.maxChildren = min(limits.maxChildren, 150)
+    capped.maxDepth = min(limits.maxDepth, 16)
+    return elements.enumerated().map { idx, element in
+      walk(root: element, initialPath: [-1 - idx], limits: capped, timeout: 1.5)
+    }
+  }
+
+  private static func isCleanlyVisible(_ element: AXUIElement, in container: CGRect) -> Bool {
+    guard let bounds = frame(element), bounds.width > 0, bounds.height > 0 else { return false }
+    let intersection = bounds.intersection(container)
+    guard !intersection.isNull, !intersection.isEmpty else { return false }
+    let minW = min(bounds.width * 0.5, 4.0)
+    let minH = min(bounds.height * 0.5, 4.0)
+    return intersection.width >= minW && intersection.height >= minH
+  }
+
+  private static func trySetScrollToVisibleAttribute(_ element: AXUIElement) -> Bool {
+    var settable: DarwinBoolean = false
+    guard AXUIElementIsAttributeSettable(element, "AXScrollToVisible" as CFString, &settable) == .success,
+          settable.boolValue
+    else { return false }
+    return AXUIElementSetAttributeValue(element, "AXScrollToVisible" as CFString, kCFBooleanTrue) == .success
+  }
+
+  private static func pollUntilVisible(_ element: AXUIElement, in container: CGRect, deadline: Date) -> Bool {
+    if isCleanlyVisible(element, in: container) { return true }
+    while Date() < deadline {
+      Thread.sleep(forTimeInterval: 0.025)
+      if isCleanlyVisible(element, in: container) { return true }
+    }
+    return isCleanlyVisible(element, in: container)
+  }
+
+  /// Attempts to scroll `element` into view via `AXScrollToVisible` (action and settable attribute)
+  /// and ancestor `AXScrollArea`/`AXGroup`/`AXCell` scrolling (`AXScrollToShowDescendant` /
+  /// `AXScrollToVisible`, up to 8 levels). When `containerFrame` is supplied, polls every 25ms
+  /// (up to 400ms total) until `element`'s frame intersects `containerFrame` cleanly.
+  static func scrollToVisible(_ element: AXUIElement, containerFrame: Rect? = nil) -> Bool {
+    AXUIElementSetMessagingTimeout(element, 1.0)
+    let container = containerFrame?.cgRect
+    if let container, isCleanlyVisible(element, in: container) {
+      return true
+    }
+
+    let deadline = Date().addingTimeInterval(0.4)
+    var attemptedScroll = false
+
+    if AXUIElementPerformAction(element, "AXScrollToVisible" as CFString) == .success {
+      attemptedScroll = true
+    } else if trySetScrollToVisibleAttribute(element) {
+      attemptedScroll = true
+    }
+
+    if let container {
+      if attemptedScroll {
+        let quickDeadline = min(deadline, Date().addingTimeInterval(0.15))
+        if pollUntilVisible(element, in: container, deadline: quickDeadline) { return true }
+      }
+    } else if attemptedScroll {
+      return true
+    }
+
+    let scrollAncestorRoles: Set<String> = ["AXScrollArea", "AXGroup", "AXCell"]
     var current = element
     for _ in 0..<8 {
       guard let ancestor = parent(of: current) else { break }
       AXUIElementSetMessagingTimeout(ancestor, 1.0)
-      if let role = copyAttribute(ancestor, "AXRole").value as? String, role == "AXScrollArea" {
+      if let role = copyAttribute(ancestor, "AXRole").value as? String, scrollAncestorRoles.contains(role) {
+        var ancestorScrolled = false
         if AXUIElementSetAttributeValue(ancestor, "AXScrollToShowDescendant" as CFString, element) == .success {
-          return true
+          ancestorScrolled = true
+        } else if AXUIElementPerformAction(ancestor, "AXScrollToShowDescendant" as CFString) == .success {
+          ancestorScrolled = true
+        } else if AXUIElementPerformAction(ancestor, "AXScrollToVisible" as CFString) == .success {
+          ancestorScrolled = true
+        } else if trySetScrollToVisibleAttribute(ancestor) {
+          ancestorScrolled = true
         }
-        if AXUIElementPerformAction(ancestor, "AXScrollToShowDescendant" as CFString) == .success {
-          return true
+        if ancestorScrolled {
+          attemptedScroll = true
+          if let container {
+            if pollUntilVisible(element, in: container, deadline: deadline) { return true }
+          } else {
+            return true
+          }
         }
       }
       current = ancestor
     }
+
+    if let container {
+      if attemptedScroll {
+        return pollUntilVisible(element, in: container, deadline: deadline)
+      }
+      return isCleanlyVisible(element, in: container)
+    }
+    return attemptedScroll
+  }
+
+  static func scrollToVisible(_ element: AXUIElement, containerFrame: CGRect) -> Bool {
+    scrollToVisible(element, containerFrame: Rect(containerFrame))
+  }
+
+  private static func hitMatches(_ hit: AXUIElement, target: AXUIElement) -> Bool {
+    if CFEqual(hit, target) { return true }
+    // Check whether `hit` is a descendant of `target`.
+    var current: AXUIElement? = hit
+    for _ in 0..<16 {
+      guard let next = current.flatMap(parent(of:)) else { break }
+      if CFEqual(next, target) { return true }
+      current = next
+    }
+    // Check whether `hit` is an ancestor of `target` (e.g. control wrapping a label).
+    current = target
+    for _ in 0..<16 {
+      guard let next = current.flatMap(parent(of:)) else { break }
+      if CFEqual(next, hit) { return true }
+      current = next
+    }
     return false
+  }
+
+  /// Finds a verified clickable screen point inside `visible` for `element` by hit-testing
+  /// `appElement` at the center first, then a 3×3 inset grid (25%, 50%, 75%). Falls back to the
+  /// center of `visible` when no grid point hit-tests to `element` or its immediate lineage.
+  static func clickablePoint(for element: AXUIElement, in appElement: AXUIElement, clippedTo visible: Rect) -> CGPoint? {
+    guard visible.x.isFinite, visible.y.isFinite, visible.width.isFinite, visible.height.isFinite,
+          visible.width > 0, visible.height > 0
+    else { return nil }
+    let rect = visible.cgRect
+    let center = CGPoint(x: rect.midX, y: rect.midY)
+    if let hit = self.element(at: center, in: appElement), hitMatches(hit, target: element) {
+      return center
+    }
+    let fractions: [CGFloat] = [0.25, 0.5, 0.75]
+    for fy in fractions {
+      for fx in fractions {
+        if fx == 0.5 && fy == 0.5 { continue }
+        let candidate = CGPoint(x: rect.minX + rect.width * fx, y: rect.minY + rect.height * fy)
+        if let hit = self.element(at: candidate, in: appElement), hitMatches(hit, target: element) {
+          return candidate
+        }
+      }
+    }
+    return center
+  }
+
+  static func clickablePoint(for element: AXUIElement, in appElement: AXUIElement, clippedTo visible: CGRect) -> CGPoint? {
+    clickablePoint(for: element, in: appElement, clippedTo: Rect(visible))
+  }
+
+  private static let settleNotifications: [String] = [
+    kAXTitleChangedNotification,
+    kAXLayoutChangedNotification,
+    kAXFocusedWindowChangedNotification,
+    kAXFocusedUIElementChangedNotification,
+    kAXMenuOpenedNotification,
+    kAXSheetCreatedNotification,
+    kAXWindowCreatedNotification,
+    kAXCreatedNotification,
+    kAXUIElementDestroyedNotification,
+    kAXValueChangedNotification,
+    "AXElementBusyChanged",
+  ]
+
+  private final class SettleObserverState {
+    var lastEventUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    var eventCount = 0
+  }
+
+  @MainActor
+  private static func pumpMainRunLoop(_ seconds: CFTimeInterval) {
+    _ = CFRunLoopRunInMode(.defaultMode, seconds, false)
+  }
+
+  /// Event-driven UI settle wait modeled on Codex's `waitForUIToSettle`: attaches a temporary
+  /// `AXObserver` on `pid` for 11 accessibility mutation notifications, debouncing until
+  /// `quietSeconds` elapse without new events (and no visible busy indicator), bounded by
+  /// `maxSeconds` / `busyMaxSeconds`. Falls back to `quickFingerprint` + `hasBusyIndicator`
+  /// polling if `AXObserverCreate` fails or registers zero notifications.
+  @MainActor
+  static func waitForSettle(
+    pid: pid_t,
+    root: AXUIElement,
+    quietSeconds: Double = 0.12,
+    maxSeconds: Double = 1.0,
+    busyMaxSeconds: Double = 2.5
+  ) async {
+    let quiet = max(0.02, quietSeconds)
+    let normalMax = max(quiet, maxSeconds)
+    let busyMax = max(normalMax, busyMaxSeconds)
+
+    let state = SettleObserverState()
+    let callback: AXObserverCallback = { _, _, _, refcon in
+      guard let refcon else { return }
+      let box = Unmanaged<SettleObserverState>.fromOpaque(refcon).takeUnretainedValue()
+      box.lastEventUptime = ProcessInfo.processInfo.systemUptime
+      box.eventCount += 1
+    }
+
+    var observer: AXObserver?
+    let created = AXObserverCreate(pid, callback, &observer)
+    if created == .success, let observer {
+      let appElement = application(pid)
+      let refcon = Unmanaged.passUnretained(state).toOpaque()
+      var registered: [String] = []
+      for name in settleNotifications {
+        let status = AXObserverAddNotification(observer, appElement, name as CFString, refcon)
+        if status == .success || status == .notificationAlreadyRegistered {
+          registered.append(name)
+        }
+      }
+      if !registered.isEmpty {
+        let source = AXObserverGetRunLoopSource(observer)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        defer {
+          for name in registered {
+            AXObserverRemoveNotification(observer, appElement, name as CFString)
+          }
+          CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+
+        let start = ProcessInfo.processInfo.systemUptime
+        state.lastEventUptime = start
+        var lastBusyCheck: TimeInterval = 0
+
+        while !Task.isCancelled {
+          pumpMainRunLoop(0.02)
+          try? await Task.sleep(nanoseconds: 10_000_000)
+          let now = ProcessInfo.processInfo.systemUptime
+          let elapsed = now - start
+          if elapsed >= busyMax { break }
+          let sinceLastEvent = now - state.lastEventUptime
+          if sinceLastEvent >= quiet || elapsed >= normalMax {
+            if now - lastBusyCheck >= 0.08 || lastBusyCheck == 0 {
+              lastBusyCheck = now
+              if !hasBusyIndicator(in: root) { break }
+            }
+          }
+        }
+        withExtendedLifetime(state) {}
+        return
+      }
+    }
+
+    // Fallback when AXObserver could not be installed: bounded fingerprint + busy-indicator polling.
+    let start = ProcessInfo.processInfo.systemUptime
+    var previous = quickFingerprint(of: root)
+    var stableMatches = 0
+    let stepNs = UInt64(max(0.05, quiet) * 1_000_000_000)
+    while !Task.isCancelled {
+      if ProcessInfo.processInfo.systemUptime - start >= busyMax { break }
+      try? await Task.sleep(nanoseconds: stepNs)
+      let current = quickFingerprint(of: root)
+      if current == previous {
+        stableMatches += 1
+      } else {
+        stableMatches = 0
+        previous = current
+      }
+      let elapsed = ProcessInfo.processInfo.systemUptime - start
+      let busy = hasBusyIndicator(in: root)
+      if !busy && stableMatches >= 1 { break }
+      if !busy && elapsed >= normalMax { break }
+    }
   }
 
   /// Bounded BFS checking whether `root` currently contains a visible `AXProgressIndicator` or
@@ -418,9 +789,13 @@ enum Ax {
   static let defaultWalkTimeout: TimeInterval = 6.0
 
   static func walk(root: AXUIElement, limits: LimitsConfig, timeout: TimeInterval = defaultWalkTimeout) -> AxNode {
+    walk(root: root, initialPath: [], limits: limits, timeout: timeout)
+  }
+
+  static func walk(root: AXUIElement, initialPath: [Int], limits: LimitsConfig, timeout: TimeInterval = defaultWalkTimeout) -> AxNode {
     var budget = max(1, limits.maxNodes)
     let deadline = Date().addingTimeInterval(max(0.5, timeout))
-    return descend(root, path: [], depth: 0, limits: limits, budget: &budget, deadline: deadline) ?? AxNode()
+    return descend(root, path: initialPath, depth: 0, limits: limits, budget: &budget, deadline: deadline) ?? AxNode(path: initialPath)
   }
 
   private static func descend(

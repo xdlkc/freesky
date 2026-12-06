@@ -24,23 +24,25 @@ Prefer a dedicated API, CLI, or skill when one already handles the task; use Fre
 
 1. **Discover apps** with `list_apps` (returns running apps first, then installed apps, with `id` / `display_name` / `is_running`).
 2. **Observe first** with `get_app_state({ app, ... })`:
-   - Reads the accessibility (AX) tree with numbered `element_index` handles (`[0]`, `[1]`, ...), captures a shadow-free multi-window composite PNG screenshot (including attached sheets/popovers), and lists the app's other windows (`window_id`).
-   - Subsequent MCP/SDK `get_app_state` calls on the same window default to **incremental AX diffs** (`~` changed, `+` added, `- [N..M]` removed) to save tokens. Pass `disable_diff: true` (CLI default) whenever you need the full tree again.
-   - Pass `wait_for_settle: true` after triggering navigation or loading, or pass `return_state: true` on any action tool to automatically settle and receive the updated diff + screenshot in one round trip.
+   - Reads the accessibility (AX) tree with numbered `element_index` handles (`[0]`, `[1]`, ...), **including any open popup menus (`AXMenu`), sheets, and popovers** so menu items can be clicked directly by `element_index`, captures a shadow-free multi-window composite PNG screenshot (including attached sheets/popovers), and lists the app's other windows (`window_id`).
+   - In CLI `--text` mode (`freesky state --app <id> --text`), when the app has multiple windows, a compact `# windows: [id] "Title" (active), …` header is printed at the top so secondary dialogs/settings windows are never missed.
+   - First observation of common apps (iTerm2, Safari, Chrome, Arc, Slack, Notion, Apple Music, Numbers, Clock, Spotify) automatically injects concise `<app_specific_instructions>`.
+   - Subsequent MCP/SDK `get_app_state` calls on the same window default to **structural AX diffs** (`~` changed, `+` added, `- [N..M]` removed) with automatic long-URL shortening to save tokens. Pass `disable_diff: true` (CLI default) whenever you need the full tree again.
+   - Pass `wait_for_settle: true` after triggering navigation or loading (event-driven via `AXObserver`), or pass `return_state: true` on any action tool to automatically settle and receive the updated diff + screenshot in one round trip.
 3. **Use fresh indices only**: `element_index` is bound to the latest `get_app_state` snapshot for that window and verified against the live AX signature. If `staleElementIndex` occurs, call `get_app_state` again.
 4. **Prefer accessibility actions before coordinates**:
-   - Use `element_index` on `click`, `set_value`, `select_text`, `perform_secondary_action`, and to focus inputs for `type_text` / `press_key` / `paste`.
+   - Use `element_index` on `click`, `set_value`, `select_text`, `perform_secondary_action`, and to focus inputs for `type_text` / `press_key` / `paste`. Indexed clicks automatically scroll offscreen elements into view and hit-test for a clickable point.
    - Use screenshot `x`, `y` pixels (top-left origin) on `click`, `drag`, or `scroll` only when a target has no usable `element_index` (e.g., canvas/web custom controls).
 5. **Stay in the background by default**:
-   - Leave `foreground: false` (default) so you do not steal the user's cursor or active app.
+   - Leave `foreground: false` (default) so you do not steal the user's cursor or active app. FreeSky delivers in-process AX pointer actions even when the target window is occluded behind the user's active window, keeps target windows behind the user's app via `WindowOrderingObserver` + `CGSDisableUpdate`, and renders its optional cursor indicator strictly at the target window's z-order (never a floating border over user apps).
    - If an app returns an empty AX tree in the background or ignores background events (some Electron/Qt/Java apps or custom popups), retry with `foreground: true`.
 6. **Choose the right text input method**:
-   - `set_value`: fastest for setting a whole text field or multiline content without typing; auto-submits `AXSearchField` unless `submit: false`.
-   - `paste`: best for long, formatted, or Markdown (`format: "md"` renders rich RTF/HTML) or `"html"` content; preserves and restores the user's clipboard.
+   - `set_value`: fastest for setting a whole text field or multiline content without typing; focuses the field automatically and auto-submits search fields & browser address bars (with settle wait) unless `submit: false`.
+   - `paste`: best for long, formatted, or Markdown (`format: "md"` renders rich RTF/HTML) or `"html"` content; serialized cleanly and preserves/restores the user's clipboard.
    - `type_text`: best for realistic key-by-key typing in the focused control (newlines press Return).
    - `press_key`: supports xdotool and Codex key names (`"Return"`, `"Tab"`, `"Escape"`, `"super+c"`, `"Control_L+a"`, `"Super_L+d"`, `"super + c"`) and `duration` (hold seconds).
-   - `select_text`: use `prefix` and/or `suffix` to disambiguate repeated words; `selection_type` can be `"text"`, `"cursor_before"`, or `"cursor_after"`.
-   - `perform_secondary_action`: only call action names listed in an element's `Secondary Actions` (such as `"AXShowMenu"`).
+   - `select_text`: auto-scrolls offscreen fields into view; use `prefix` and/or `suffix` to disambiguate repeated words; `selection_type` can be `"text"`, `"cursor_before"`, or `"cursor_after"`.
+   - `perform_secondary_action`: only call action names listed in an element's `Secondary Actions` (such as `"AXShowMenu"`, which automatically suppresses background menu dismissal so you can observe and click menu items via `get_app_state`).
 
 ## Tool Surface (MCP & JS SDK)
 
@@ -61,7 +63,7 @@ Prefer a dedicated API, CLI, or skill when one already handles the task; use Fre
 - `permissionsNotGranted`: Run `freesky doctor` (or open `FreeSky.app`) and ask the user to grant Accessibility / Screen Recording to `FreeSky.app`.
 - `appNotAllowed`: Security-sensitive apps (LoginWindow, Keychain, Apple Passwords, password managers) are blocked by policy; do not try to bypass them.
 - `appApprovalDenied`: Per-app prompt mode is enabled and the user denied (or no GUI prompt was open). Ask the user before retrying.
-- `pointCovered`: In background mode, another window covers those `(x, y)` pixels. Use `element_index`, observe/wait, or ask before switching to `foreground: true`.
+- `pointCovered`: In background mode, no in-process AX element was found at those `(x, y)` pixels and another window covers the point (or the window is minimized / on another Space). Use `element_index`, observe/wait, or ask before switching to `foreground: true`.
 - `foregroundUnavailable`: Another window owns the foreground or covers the point during foreground delivery; report the `covering_app` instead of looping blindly.
 - `userStoppedSession` / `userIntervened`: The user pressed `Esc` to abort or took manual control of the target app. Stop acting immediately, check with the user, and call `get_app_state` before resuming only if requested.
 - Never submit purchases, transfers, destructive deletions, or credential changes without explicit user confirmation.

@@ -63,6 +63,7 @@ final class FixtureController: NSWindowController, NSTextFieldDelegate {
 
     let scroll = NSScrollView(frame: NSRect(x: 20, y: 20, width: 400, height: 68))
     scroll.hasVerticalScroller = true
+    scroll.scrollerStyle = .legacy
     let log = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 68))
     log.isEditable = false
     log.string = (1...60).map { "log line \($0)" }.joined(separator: "\n")

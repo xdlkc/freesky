@@ -153,6 +153,13 @@ struct Rect: Codable {
     height = rect.height
   }
 
+  init(x: Double, y: Double, width: Double, height: Double) {
+    self.x = x
+    self.y = y
+    self.width = width
+    self.height = height
+  }
+
   var cgRect: CGRect { CGRect(x: x, y: y, width: width, height: height) }
   var json: [String: Any] { ["x": x, "y": y, "width": width, "height": height] }
 }

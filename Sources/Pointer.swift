@@ -73,18 +73,23 @@ enum Pointer {
 
   /// The process and window the events of an action at the point name, or why there is none.
   ///
-  /// The app's own window is named, unless the element at the point, or its first child, is served by
-  /// another application: then that process and the hosting window are. Safari's content counts as its
-  /// own. When the window is the one a click there reaches, the whole screen is asked once more and
-  /// decides. An app's own window that is not that one is refused: another window is over the point.
+  /// Matches Codex's `ApplicationUIElement.target(forMouseEventAt:)`:
+  /// - When the app's own window contains an AX element at the point (`facts.element == true`):
+  ///   - If served by an out-of-process helper (`facts.served != nil`), target that helper without
+  ///     requiring the window to be frontmost.
+  ///   - If served in-process (`facts.served == nil`), target `(facts.app, window.window)` directly
+  ///     WITHOUT setting `mustReach = true`, so occluded background windows can be clicked/scrolled/dragged
+  ///     in the background without throwing `pointCovered`.
+  /// - Only when `facts.served == nil && facts.element == false` (no AX element found at that coordinate
+  ///   and not Safari) do we set `mustReach = true` and require `facts.frontmost` + `facts.wideElement`.
   static func target(_ facts: Facts) throws -> Target {
     guard let window = facts.window else { throw Miss.outside }
     var chosen: Target?
     var mustReach = false
     if window.pid == facts.app {
-      if facts.element {
-        if let served = facts.served { chosen = served } else { mustReach = true }
-      } else if facts.safari {
+      if let served = facts.served {
+        chosen = served
+      } else if facts.element || facts.safari {
         chosen = Target(pid: facts.app, window: window.window)
       } else {
         mustReach = true

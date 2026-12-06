@@ -228,6 +228,7 @@ enum Worker {
   static func cleanupOnSignal() {
     appPumpTimer?.invalidate()
     appPumpTimer = nil
+    serveDelegate = nil
     embeddedTask?.cancel()
     embeddedTask = nil
     ControlOverlay.shared.hide()
@@ -652,6 +653,35 @@ enum Worker {
     }
   }
 
+  /// Initializes `NSApplication.shared` (as `.accessory`) only when needed for the non-floating
+  /// target-window cursor indicator, interactive per-app approval dialogs, or Finder reopen events
+  /// of `FreeSky.app`. Headless bare-executable workers without UI features stay pure CLI processes.
+  @MainActor
+  private static func ensureAppKitIfNeeded(config: AppConfig, paths: Paths, activity: Activity) {
+    guard NSApp == nil else { return }
+    guard config.ui.visualIndicator || config.apps.approval == "prompt" || FreeSky.appBundle() != nil else { return }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let delegate = ServeAppDelegate(paths: paths) {
+      activity.uiAttached = true
+    }
+    serveDelegate = delegate
+    app.delegate = delegate
+    app.finishLaunching()
+    // Drain AppKit events non-blockingly so target-window cursor overlays, alerts, status items and
+    // Finder reopen events work cleanly without blocking Swift concurrency's MainActor executor.
+    let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+      MainActor.assumeIsolated {
+        guard let runningApp = NSApp else { return }
+        while let event = runningApp.nextEvent(matching: .any, until: nil, inMode: .default, dequeue: true) {
+          runningApp.sendEvent(event)
+        }
+      }
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    appPumpTimer = timer
+  }
+
   /// `freesky serve`: answers the other freesky processes until none has needed it for a while.
   static func serve(paths: Paths) async -> Int32 {
     let path = socketPath(paths).path
@@ -672,28 +702,7 @@ enum Worker {
       activeSocket = (listener, path)
       embeddedPaths = paths
       let config = (try? AppConfig.load(paths)) ?? AppConfig()
-      if config.ui.visualIndicator || config.apps.approval == "prompt" || FreeSky.appBundle() != nil {
-        let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
-        let delegate = ServeAppDelegate(paths: paths) {
-          activity.uiAttached = true
-        }
-        serveDelegate = delegate
-        app.delegate = delegate
-        app.finishLaunching()
-        // Drain AppKit events non-blockingly so overlays, alerts, status items and Finder reopen
-        // events work cleanly without blocking Swift concurrency's MainActor executor.
-        let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
-          MainActor.assumeIsolated {
-            guard let runningApp = NSApp else { return }
-            while let event = runningApp.nextEvent(matching: .any, until: nil, inMode: .default, dequeue: true) {
-              runningApp.sendEvent(event)
-            }
-          }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        appPumpTimer = timer
-      }
+      ensureAppKitIfNeeded(config: config, paths: paths, activity: activity)
     }
     log(paths, "listening (pid \(getpid()), version \(freeskyVersion))")
 
@@ -707,6 +716,7 @@ enum Worker {
         if !activity.uiAttached && activity.inFlight == 0 && Date().timeIntervalSince(activity.last) >= idleExit {
           appPumpTimer?.invalidate()
           appPumpTimer = nil
+          serveDelegate = nil
           ControlOverlay.shared.hide()
           ActivityState.clear(at: paths.activity)
           cleanupActiveSocket()
@@ -729,6 +739,7 @@ enum Worker {
       await MainActor.run {
         appPumpTimer?.invalidate()
         appPumpTimer = nil
+        serveDelegate = nil
         ControlOverlay.shared.hide()
         ActivityState.clear(at: paths.activity)
         cleanupActiveSocket()
@@ -745,6 +756,7 @@ enum Worker {
     await MainActor.run {
       appPumpTimer?.invalidate()
       appPumpTimer = nil
+      serveDelegate = nil
       ControlOverlay.shared.hide()
       ActivityState.clear(at: paths.activity)
       cleanupActiveSocket()
@@ -766,6 +778,12 @@ enum Worker {
   ) async -> Handled {
     activity.inFlight += 1
     activity.last = Date()
+    if let config = try? AppConfig.load(paths) {
+      ensureAppKitIfNeeded(config: config, paths: paths, activity: activity)
+      if !config.ui.visualIndicator {
+        ControlOverlay.shared.hide()
+      }
+    }
     defer {
       activity.inFlight -= 1
       activity.last = Date()

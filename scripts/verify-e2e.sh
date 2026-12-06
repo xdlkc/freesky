@@ -323,7 +323,16 @@ point_of() {
     }
   ' "$FREESKY_HOME/cache/snapshot-io.freesky.Fixture.json" "$@"
 }
-if [ "$(run_freesky apps | contains '"io.freesky.Fixture"'; echo $?)" = 0 ] && [ "$(run_freesky state --app io.freesky.Fixture --no-screenshot | jget app_active)" = true ]; then
+fixture_active() {
+  run_freesky apps | node -e '
+    const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const app = (data.apps || []).find((a) => a.id === "io.freesky.Fixture");
+    process.stdout.write(app && app.active ? "true" : "false");
+  ' 2> /dev/null || echo "false"
+}
+started_in_background=y
+if [ "$(fixture_active)" = true ]; then
+  started_in_background=n
   echo "note  the fixture is the active app, so the deliveries below were not exercised in the background"
 fi
 run "background type_text is delivered" type --app io.freesky.Fixture --index "$field" --text " typed"
@@ -340,39 +349,31 @@ run "typing with no element named is delivered" type --app io.freesky.Fixture --
 value_of > /dev/null
 expect "a background Tab moved the keyboard focus to the next control, which then took the typing" y "$(yesno grep -qF 'textfield (focused) Id: entry2 Value: after tab' "$FREESKY_HOME/now.txt")"
 value_of > /dev/null
+# FreeSky opened the fixture behind whatever was in front. Per Codex's Pointer.target rule,
+# an in-process AX element at the point receives background clicks, scrolls, and drags even
+# when occluded behind another app's window, without popping the fixture to the front.
 run_freesky click --app io.freesky.Fixture --x "$(point_of textfield entry | jget x)" --y "$(point_of textfield entry | jget y)" > "$FREESKY_HOME/last.json"
-# FreeSky opened the fixture behind whatever was in front. Where another app's window is drawn over the
-# point, a pointer event there is refused (Codex's rule: it would not reach what the app shows), so what
-# the app does with such events cannot be exercised here; it is below, with the fixture in front.
-covered=0
-if [ "$(jget error.code < "$FREESKY_HOME/last.json" 2> /dev/null)" = pointCovered ]; then
-  covered=1
-  expect "a pointer event at a point another app's window is drawn over is refused, and says by whom" y "$(yesno grep -q '"covering_app"' "$FREESKY_HOME/last.json")"
-  echo "note  $(jget error.message < "$FREESKY_HOME/last.json")"
-  echo "note  so 9 checks of pointer events sent to the fixture in the background are skipped."
-  skipped=$((skipped + 9))
-else
-  expect "a background click by coordinates is delivered" true "$(jget ok < "$FREESKY_HOME/last.json")"
-fi
+expect "a background click by coordinates is delivered" true "$(jget ok < "$FREESKY_HOME/last.json")"
 run "typing after the coordinate click is delivered" type --app io.freesky.Fixture --text "X"
 value_of > /dev/null
-if [ "$covered" = 0 ]; then
-  # The click set the caret where it landed, so where the X went is not fixed; which field took it is.
-  expect "the coordinate click put the keyboard focus on the first field" y "$(yesno grep -qE 'textfield \(focused\) Id: entry Value: .*X' "$FREESKY_HOME/now.txt")"
-  run_freesky click --app io.freesky.Fixture --x "$(point_of checkbox | jget x)" --y "$(point_of checkbox | jget y)" > "$FREESKY_HOME/last.json"
-  expect "a background click toggles the checkbox" y "$(yesno contains "$(value_of)" 'checkbox (checked)')"
-  run "a background scroll is delivered" scroll --app io.freesky.Fixture --index "$area" --direction down --lines 5
-  expect "the background scroll scrolled the log" y "$(yesno contains "$(value_of)" 'Value: scroll 50')"
-  scrolled_before="$(grep -oE 'Value: scroll [0-9]+' "$FREESKY_HOME/now.txt" | grep -oE '[0-9]+')"
-  run "a background drag is delivered" drag --app io.freesky.Fixture --x "$(point_of knob | jget x)" --y "$(point_of knob | jget y)" \
-    --to-x "$(point_of knob | jget x)" --to-y "$(point_of knob | jget toY)"
-  scrolled_after="$(value_of > /dev/null; grep -oE 'Value: scroll [0-9]+' "$FREESKY_HOME/now.txt" | grep -oE '[0-9]+')"
-  expect "the background drag moved the scroll bar's knob" y "$([ "${scrolled_after:-0}" -gt "${scrolled_before:-0}" ] && echo y || echo n)"
-  # Once the log is scrolled, its own centre is above the scroll view, among the text fields: a scroll
-  # by element index must still be aimed at the part of the log that shows.
-  run "a background scroll reaches a log that is already scrolled" scroll --app io.freesky.Fixture --index "$area" --direction down --lines 5
-  scrolled_more="$(value_of > /dev/null; grep -oE 'Value: scroll [0-9]+' "$FREESKY_HOME/now.txt" | grep -oE '[0-9]+')"
-  expect "the background scroll scrolled the scrolled log further (${scrolled_after:-?} to ${scrolled_more:-?})" y "$([ "${scrolled_more:-0}" -gt "${scrolled_after:-0}" ] && echo y || echo n)"
+# The click set the caret where it landed, so where the X went is not fixed; which field took it is.
+expect "the coordinate click put the keyboard focus on the first field" y "$(yesno grep -qE 'textfield \(focused\) Id: entry Value: .*X' "$FREESKY_HOME/now.txt")"
+run_freesky click --app io.freesky.Fixture --x "$(point_of checkbox | jget x)" --y "$(point_of checkbox | jget y)" > "$FREESKY_HOME/last.json"
+expect "a background click toggles the checkbox" y "$(yesno contains "$(value_of)" 'checkbox (checked)')"
+run "a background scroll is delivered" scroll --app io.freesky.Fixture --index "$area" --direction down --lines 5
+expect "the background scroll scrolled the log" y "$(yesno contains "$(value_of)" 'Value: scroll 50')"
+scrolled_before="$(grep -oE 'Value: scroll [0-9]+' "$FREESKY_HOME/now.txt" | grep -oE '[0-9]+')"
+run "a background drag is delivered" drag --app io.freesky.Fixture --x "$(point_of knob | jget x)" --y "$(point_of knob | jget y)" \
+  --to-x "$(point_of knob | jget x)" --to-y "$(point_of knob | jget toY)"
+scrolled_after="$(value_of > /dev/null; grep -oE 'Value: scroll [0-9]+' "$FREESKY_HOME/now.txt" | grep -oE '[0-9]+')"
+expect "the background drag moved the scroll bar's knob" y "$([ "${scrolled_after:-0}" -gt "${scrolled_before:-0}" ] && echo y || echo n)"
+# Once the log is scrolled, its own centre is above the scroll view, among the text fields: a scroll
+# by element index must still be aimed at the part of the log that shows.
+run "a background scroll reaches a log that is already scrolled" scroll --app io.freesky.Fixture --index "$area" --direction down --lines 5
+scrolled_more="$(value_of > /dev/null; grep -oE 'Value: scroll [0-9]+' "$FREESKY_HOME/now.txt" | grep -oE '[0-9]+')"
+expect "the background scroll scrolled the scrolled log further (${scrolled_after:-?} to ${scrolled_more:-?})" y "$([ "${scrolled_more:-0}" -gt "${scrolled_after:-0}" ] && echo y || echo n)"
+if [ "$started_in_background" = y ]; then
+  expect "background actions did not pop the fixture to the front" false "$(fixture_active)"
 fi
 run_freesky set-value --app io.freesky.Fixture --index "$field" --value "" > /dev/null
 value_of > /dev/null

@@ -3,21 +3,24 @@ import CoreGraphics
 import Foundation
 import QuartzCore
 
-/// Click-through, screenshot-excluded visual overlay rendered while FreeSky controls a target app.
+/// Click-through, screenshot-excluded target-window cursor indicator rendered while FreeSky
+/// performs pointer/keyboard actions on a visible target window.
 ///
-/// CRITICAL: Never touches `NSApplication.shared` or any AppKit window API unless `NSApp != nil`,
-/// so headless CLI / `freesky mcp` invocations never register with LaunchServices.
+/// Mirrors Codex Computer Use's `ComputerUseCursor.Window` z-order behavior:
+/// - Never creates or shows a floating window border or banner over the user's active apps.
+/// - Places the subtle fog cursor at the target window's own window level (normally `.normal` / `0`)
+///   and orders it immediately `.above` ONLY `targetWindowId`, so occluded background windows
+///   never bleed through foreground apps.
+/// - CRITICAL: Never touches `NSApplication.shared` or any AppKit window API unless `NSApp != nil`,
+///   so headless CLI / `freesky mcp` invocations never register with LaunchServices.
 @MainActor
 final class ControlOverlay {
   static let shared = ControlOverlay()
 
-  private var borderPanel: OverlayPanel?
-  private var borderView: WindowBorderView?
   private var cursorPanel: OverlayPanel?
   private var cursorView: CursorActionView?
-  private var hideWorkItem: DispatchWorkItem?
   private var cursorHideWorkItem: DispatchWorkItem?
-  private var borderGeneration: UInt64 = 0
+  private var autoHideWorkItem: DispatchWorkItem?
   private var cursorGeneration: UInt64 = 0
 
   private init() {}
@@ -47,67 +50,43 @@ final class ControlOverlay {
 
   // MARK: - Public API
 
-  /// Displays a translucent cyan/blue rounded border around `frame` and a top-right status pill.
+  /// Intentionally a no-op kept only for source compatibility.
+  /// FreeSky follows Codex Computer Use's non-intrusive visual UX and never draws
+  /// a floating window border or status pill over target or foreground windows.
+  @available(*, deprecated, message: "Window border overlay has been removed; use showCursorAction(at:kind:targetWindowId:targetWindowLayer:) instead.")
   func showWindowBorder(frame: Rect, appName: String) {
-    guard NSApp != nil else { return }
-    guard frame.width.isFinite, frame.height.isFinite, frame.x.isFinite, frame.y.isFinite else { return }
-    guard frame.width >= 4, frame.height >= 4 else { return }
-
-    borderGeneration &+= 1
-    hideWorkItem?.cancel()
-    hideWorkItem = nil
-
-    let pad: CGFloat = 4
-    let targetRect = Self.appKitRect(from: frame).insetBy(dx: -pad, dy: -pad)
-
-    let panel: OverlayPanel
-    let view: WindowBorderView
-    let wasVisible: Bool
-    if let existingPanel = borderPanel, let existingView = borderView {
-      panel = existingPanel
-      view = existingView
-      wasVisible = panel.isVisible && panel.alphaValue > 0.05
-    } else {
-      panel = makeOverlayPanel(frame: targetRect)
-      view = WindowBorderView(frame: NSRect(origin: .zero, size: targetRect.size))
-      view.autoresizingMask = [.width, .height]
-      panel.contentView = view
-      borderPanel = panel
-      borderView = view
-      wasVisible = false
-    }
-
-    panel.setFrame(targetRect, display: false)
-    view.frame = NSRect(origin: .zero, size: targetRect.size)
-    view.borderInset = pad
-    view.labelText = "FreeSky · \(appName) · Esc 中断"
-    view.needsDisplay = true
-
-    if !wasVisible {
-      panel.alphaValue = 0
-    }
-    panel.orderFrontRegardless()
-
-    NSAnimationContext.runAnimationGroup { context in
-      context.duration = wasVisible ? 0.08 : 0.14
-      context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-      panel.animator().alphaValue = 1.0
-    }
-
-    scheduleAutoHide(after: 2.0)
+    _ = frame
+    _ = appName
   }
 
-  /// Displays a compact animated ripple/badge centered at `point` and fades out smoothly over ~0.45s.
-  func showCursorAction(at point: CGPoint, kind: String) {
+  /// Displays a subtle Codex-inspired soft glowing fog cursor centered at `point`, ordered
+  /// immediately above `targetWindowId` at `targetWindowLayer`, and fades out smoothly over ~0.45s.
+  ///
+  /// Returns early without showing anything when `NSApp == nil`, `targetWindowId == nil`,
+  /// or the target window is not on the active Space.
+  func showCursorAction(
+    at point: CGPoint,
+    kind: String,
+    targetWindowId: UInt32? = nil,
+    targetWindowLayer: Int = 0
+  ) {
     guard NSApp != nil else { return }
     guard point.x.isFinite, point.y.isFinite else { return }
+    guard let wid = targetWindowId, wid != 0 else { return }
+
+    guard Apps.isWindowOnActiveSpace(wid) else {
+      hide()
+      return
+    }
 
     cursorGeneration &+= 1
     let gen = cursorGeneration
     cursorHideWorkItem?.cancel()
     cursorHideWorkItem = nil
+    autoHideWorkItem?.cancel()
+    autoHideWorkItem = nil
 
-    let size: CGFloat = 44
+    let size: CGFloat = 56
     let center = Self.appKitPoint(from: point)
     let rect = NSRect(x: center.x - size / 2, y: center.y - size / 2, width: size, height: size)
 
@@ -117,7 +96,7 @@ final class ControlOverlay {
       panel = existingPanel
       view = existingView
     } else {
-      panel = makeOverlayPanel(frame: rect)
+      panel = makeCursorPanel(frame: rect, level: targetWindowLayer)
       view = CursorActionView(frame: NSRect(origin: .zero, size: rect.size))
       view.autoresizingMask = [.width, .height]
       panel.contentView = view
@@ -125,10 +104,19 @@ final class ControlOverlay {
       cursorView = view
     }
 
+    panel.level = NSWindow.Level(rawValue: targetWindowLayer)
+    panel.collectionBehavior = [.ignoresCycle, .transient]
+    panel.ignoresMouseEvents = true
+    panel.sharingType = .none
     panel.setFrame(rect, display: false)
     view.frame = NSRect(origin: .zero, size: rect.size)
+
+    NSAnimationContext.runAnimationGroup { context in
+      context.duration = 0
+      panel.animator().alphaValue = 1.0
+    }
     panel.alphaValue = 1.0
-    panel.orderFrontRegardless()
+    panel.order(.above, relativeTo: Int(wid))
     view.trigger(kind: kind)
 
     NSAnimationContext.runAnimationGroup { context in
@@ -147,47 +135,46 @@ final class ControlOverlay {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.48, execute: work)
   }
 
-  /// Schedules hiding the window border overlay after `seconds`.
+  /// Schedules hiding the cursor overlay after `seconds` if it is still visible.
+  /// Does not delay an in-progress `showCursorAction` fade-out.
   func scheduleAutoHide(after seconds: TimeInterval = 1.5) {
     guard NSApp != nil else { return }
-    hideWorkItem?.cancel()
-    let gen = borderGeneration
+    autoHideWorkItem?.cancel()
+    let gen = cursorGeneration
     let delay = max(0.05, seconds)
     let work = DispatchWorkItem { [weak self] in
       MainActor.assumeIsolated {
-        guard let self, self.borderGeneration == gen else { return }
-        guard let panel = self.borderPanel, panel.isVisible else { return }
+        guard let self, self.cursorGeneration == gen else { return }
+        guard let panel = self.cursorPanel, panel.isVisible else { return }
         NSAnimationContext.runAnimationGroup({ context in
-          context.duration = 0.18
-          context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+          context.duration = 0.16
+          context.timingFunction = CAMediaTimingFunction(name: .easeOut)
           panel.animator().alphaValue = 0.0
         }, completionHandler: { [weak self] in
           Task { @MainActor in
-            guard let self, self.borderGeneration == gen else { return }
-            self.borderPanel?.orderOut(nil)
+            guard let self, self.cursorGeneration == gen else { return }
+            self.cursorPanel?.orderOut(nil)
           }
         })
       }
     }
-    hideWorkItem = work
+    autoHideWorkItem = work
     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
   }
 
-  /// Cancels any scheduled hide timers and immediately hides all overlay windows.
+  /// Cancels any scheduled hide timers and immediately hides the cursor overlay window.
   func hide() {
-    borderGeneration &+= 1
     cursorGeneration &+= 1
-    hideWorkItem?.cancel()
-    hideWorkItem = nil
     cursorHideWorkItem?.cancel()
     cursorHideWorkItem = nil
-    borderPanel?.orderOut(nil)
+    autoHideWorkItem?.cancel()
+    autoHideWorkItem = nil
     cursorPanel?.orderOut(nil)
   }
 
   // MARK: - Panel Construction
 
-  private func makeOverlayPanel(frame: NSRect) -> OverlayPanel {
+  private func makeCursorPanel(frame: NSRect, level: Int) -> OverlayPanel {
     let panel = OverlayPanel(
       contentRect: frame,
       styleMask: [.borderless, .nonactivatingPanel],
@@ -199,8 +186,8 @@ final class ControlOverlay {
     panel.hasShadow = false
     panel.ignoresMouseEvents = true
     panel.sharingType = .none
-    panel.level = .floating
-    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    panel.level = NSWindow.Level(rawValue: level)
+    panel.collectionBehavior = [.ignoresCycle, .transient]
     panel.isReleasedWhenClosed = false
     panel.hidesOnDeactivate = false
     panel.animationBehavior = .none
@@ -215,82 +202,11 @@ private final class OverlayPanel: NSPanel {
   override var canBecomeMain: Bool { false }
 }
 
-// MARK: - Window Border View
-
-private final class WindowBorderView: NSView {
-  var borderInset: CGFloat = 4
-  var labelText: String = "FreeSky · Esc 中断"
-
-  override var isOpaque: Bool { false }
-
-  override func draw(_ dirtyRect: NSRect) {
-    NSColor.clear.setFill()
-    dirtyRect.fill()
-
-    let lineWidth: CGFloat = 2.5
-    let strokeRect = bounds.insetBy(dx: borderInset, dy: borderInset)
-    guard strokeRect.width > 4, strokeRect.height > 4 else { return }
-
-    let radius: CGFloat = min(10, min(strokeRect.width, strokeRect.height) / 4)
-
-    // Subtle outer glow
-    let outerPath = NSBezierPath(roundedRect: strokeRect.insetBy(dx: -1.25, dy: -1.25), xRadius: radius + 1, yRadius: radius + 1)
-    NSColor(calibratedRed: 0.10, green: 0.65, blue: 1.0, alpha: 0.24).setStroke()
-    outerPath.lineWidth = 5.0
-    outerPath.stroke()
-
-    // Crisp translucent cyan/blue border
-    let borderPath = NSBezierPath(roundedRect: strokeRect, xRadius: radius, yRadius: radius)
-    NSColor(calibratedRed: 0.16, green: 0.72, blue: 1.0, alpha: 0.90).setStroke()
-    borderPath.lineWidth = lineWidth
-    borderPath.stroke()
-
-    // Top-right pill badge inside the border so it never clips off-screen on full-screen windows.
-    let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-    let attributes: [NSAttributedString.Key: Any] = [
-      .font: font,
-      .foregroundColor: NSColor.white,
-    ]
-    let attributed = NSAttributedString(string: labelText, attributes: attributes)
-    let textSize = attributed.size()
-    let pillPadX: CGFloat = 9
-    let pillPadY: CGFloat = 4
-    let maxPillWidth = max(48, strokeRect.width - 16)
-    let pillWidth = min(maxPillWidth, ceil(textSize.width) + pillPadX * 2)
-    let pillHeight = ceil(textSize.height) + pillPadY * 2
-    guard strokeRect.height >= pillHeight + 12 else { return }
-
-    let pillRect = NSRect(
-      x: strokeRect.maxX - pillWidth - 8,
-      y: strokeRect.maxY - pillHeight - 8,
-      width: pillWidth,
-      height: pillHeight
-    )
-
-    let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: pillHeight / 2, yRadius: pillHeight / 2)
-    NSColor(calibratedRed: 0.05, green: 0.11, blue: 0.18, alpha: 0.84).setFill()
-    pillPath.fill()
-
-    NSColor(calibratedRed: 0.20, green: 0.76, blue: 1.0, alpha: 0.75).setStroke()
-    pillPath.lineWidth = 1.0
-    pillPath.stroke()
-
-    let textRect = NSRect(
-      x: pillRect.minX + pillPadX,
-      y: pillRect.minY + (pillHeight - textSize.height) / 2,
-      width: pillWidth - pillPadX * 2,
-      height: textSize.height
-    )
-    attributed.draw(with: textRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
-  }
-}
-
-// MARK: - Cursor Action Ripple View
+// MARK: - Soft Fog Cursor View
 
 private final class CursorActionView: NSView {
-  private let ringLayer = CAShapeLayer()
-  private let fillLayer = CAShapeLayer()
-  private let badgeLayer = CATextLayer()
+  private let fogLayer = CAGradientLayer()
+  private let coreLayer = CAShapeLayer()
 
   override var isOpaque: Bool { false }
 
@@ -311,81 +227,95 @@ private final class CursorActionView: NSView {
   private func setupLayers() {
     guard let root = layer else { return }
 
-    fillLayer.lineWidth = 0
-    root.addSublayer(fillLayer)
+    fogLayer.type = .radial
+    fogLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
+    fogLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
+    fogLayer.locations = [0.0, 0.42, 0.76, 1.0]
+    root.addSublayer(fogLayer)
 
-    ringLayer.fillColor = NSColor.clear.cgColor
-    ringLayer.lineWidth = 2.5
-    root.addSublayer(ringLayer)
-
-    badgeLayer.alignmentMode = .center
-    badgeLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-    badgeLayer.font = NSFont.systemFont(ofSize: 9, weight: .bold)
-    badgeLayer.fontSize = 9
-    badgeLayer.foregroundColor = NSColor.white.cgColor
-    root.addSublayer(badgeLayer)
+    coreLayer.lineWidth = 1.0
+    coreLayer.shadowOffset = .zero
+    coreLayer.shadowRadius = 4.5
+    coreLayer.shadowOpacity = 0.65
+    root.addSublayer(coreLayer)
   }
 
   func trigger(kind: String) {
-    let normalized = kind.lowercased()
     let accent: NSColor
-    let glyph: String
-    switch normalized {
+    switch kind.lowercased() {
     case "drag":
-      accent = NSColor(calibratedRed: 0.56, green: 0.36, blue: 1.0, alpha: 1.0)
-      glyph = "⇄"
+      accent = NSColor(calibratedRed: 0.54, green: 0.44, blue: 0.98, alpha: 1.0)
     case "scroll":
-      accent = NSColor(calibratedRed: 0.12, green: 0.78, blue: 0.62, alpha: 1.0)
-      glyph = "↕"
+      accent = NSColor(calibratedRed: 0.24, green: 0.78, blue: 0.68, alpha: 1.0)
     case "type", "paste", "key", "press":
-      accent = NSColor(calibratedRed: 1.0, green: 0.62, blue: 0.16, alpha: 1.0)
-      glyph = "T"
+      accent = NSColor(calibratedRed: 0.96, green: 0.68, blue: 0.30, alpha: 1.0)
     default:
-      accent = NSColor(calibratedRed: 0.16, green: 0.72, blue: 1.0, alpha: 1.0)
-      glyph = "•"
+      accent = NSColor(calibratedRed: 0.32, green: 0.72, blue: 0.98, alpha: 1.0)
     }
 
     let center = CGPoint(x: bounds.midX, y: bounds.midY)
-    let ringRect = bounds.insetBy(dx: 4, dy: 4)
-    let dotRect = NSRect(x: center.x - 8, y: center.y - 8, width: 16, height: 16)
+    let dotDiameter: CGFloat = 8.0
+    let dotRect = NSRect(
+      x: center.x - dotDiameter / 2,
+      y: center.y - dotDiameter / 2,
+      width: dotDiameter,
+      height: dotDiameter
+    )
 
     CATransaction.begin()
     CATransaction.setDisableActions(true)
 
-    ringLayer.removeAllAnimations()
-    fillLayer.removeAllAnimations()
+    fogLayer.removeAllAnimations()
+    coreLayer.removeAllAnimations()
 
-    ringLayer.bounds = bounds
-    ringLayer.position = center
-    ringLayer.path = CGPath(ellipseIn: ringRect, transform: nil)
-    ringLayer.strokeColor = accent.withAlphaComponent(0.92).cgColor
+    fogLayer.bounds = bounds
+    fogLayer.position = center
+    fogLayer.colors = [
+      accent.withAlphaComponent(0.36).cgColor,
+      accent.withAlphaComponent(0.14).cgColor,
+      accent.withAlphaComponent(0.03).cgColor,
+      accent.withAlphaComponent(0.0).cgColor,
+    ]
+    fogLayer.opacity = 1.0
 
-    fillLayer.bounds = bounds
-    fillLayer.position = center
-    fillLayer.path = CGPath(ellipseIn: dotRect, transform: nil)
-    fillLayer.fillColor = accent.withAlphaComponent(0.85).cgColor
+    coreLayer.bounds = bounds
+    coreLayer.position = center
+    coreLayer.path = CGPath(ellipseIn: dotRect, transform: nil)
+    coreLayer.fillColor = NSColor.white.withAlphaComponent(0.92).cgColor
+    coreLayer.strokeColor = accent.withAlphaComponent(0.55).cgColor
+    coreLayer.shadowColor = accent.cgColor
+    coreLayer.opacity = 1.0
 
-    badgeLayer.string = glyph
-    badgeLayer.frame = NSRect(x: center.x - 8, y: center.y - 6.5, width: 16, height: 13)
     CATransaction.commit()
 
-    let scaleAnim = CABasicAnimation(keyPath: "transform.scale")
-    scaleAnim.fromValue = 0.45
-    scaleAnim.toValue = 1.08
-    scaleAnim.duration = 0.42
-    scaleAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
-    scaleAnim.fillMode = .forwards
-    scaleAnim.isRemovedOnCompletion = false
+    let timing = CAMediaTimingFunction(name: .easeOut)
 
-    let opacityAnim = CABasicAnimation(keyPath: "opacity")
-    opacityAnim.fromValue = 0.95
-    opacityAnim.toValue = 0.0
-    opacityAnim.duration = 0.44
-    opacityAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
-    opacityAnim.fillMode = .forwards
-    opacityAnim.isRemovedOnCompletion = false
+    let fogScale = CABasicAnimation(keyPath: "transform.scale")
+    fogScale.fromValue = 0.72
+    fogScale.toValue = 1.12
+    fogScale.duration = 0.44
+    fogScale.timingFunction = timing
+    fogScale.fillMode = .forwards
+    fogScale.isRemovedOnCompletion = false
 
-    ringLayer.add(scaleAnim, forKey: "freesky.ripple.scale")
-    ringLayer.add(opacityAnim, forKey: "freesky.ripple.opacity")
+    let fogOpacity = CABasicAnimation(keyPath: "opacity")
+    fogOpacity.fromValue = 1.0
+    fogOpacity.toValue = 0.0
+    fogOpacity.duration = 0.44
+    fogOpacity.timingFunction = timing
+    fogOpacity.fillMode = .forwards
+    fogOpacity.isRemovedOnCompletion = false
+
+    let coreScale = CABasicAnimation(keyPath: "transform.scale")
+    coreScale.fromValue = 1.0
+    coreScale.toValue = 0.76
+    coreScale.duration = 0.42
+    coreScale.timingFunction = timing
+    coreScale.fillMode = .forwards
+    coreScale.isRemovedOnCompletion = false
+
+    fogLayer.add(fogScale, forKey: "freesky.fog.scale")
+    fogLayer.add(fogOpacity, forKey: "freesky.fog.opacity")
+    coreLayer.add(coreScale, forKey: "freesky.core.scale")
   }
 }

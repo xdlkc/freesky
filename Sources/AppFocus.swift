@@ -2,6 +2,447 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 
+/// Low-level SkyLight / CoreGraphics SPI bindings used for global WindowServer update freezing,
+/// continuous window-order change notifications (event 808), Dock attention suppression, and
+/// fast single-window owner lookups. Every private symbol is resolved lazily and fails gracefully
+/// if unavailable on a future macOS build.
+enum WindowServerSPI {
+  private typealias MainConnectionIDFn = @convention(c) () -> Int32
+  private typealias DisableUpdateFn = @convention(c) (Int32) -> Int32
+  private typealias ReenableUpdateFn = @convention(c) (Int32) -> Int32
+  private typealias NotifyProc = @convention(c) (UInt32, UnsafeMutableRawPointer?, Int, UnsafeMutableRawPointer?, Int32) -> Void
+  private typealias RegisterNotifyFn = @convention(c) (Int32, NotifyProc, UInt32, UnsafeMutableRawPointer?) -> Int32
+  private typealias RemoveNotifyFn = @convention(c) (Int32, NotifyProc, UInt32, UnsafeMutableRawPointer?) -> Int32
+  private typealias RequestWindowNotificationsFn = @convention(c) (Int32, UnsafePointer<CGWindowID>?, Int32) -> Int32
+  private typealias GetProcessForPIDFn = @convention(c) (pid_t, UnsafeMutablePointer<ProcessSerialNumber>) -> Int32
+  private typealias SetDesiresAttentionFn = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, Bool) -> Int32
+
+  /// SkyLight event ID for window z-order changes (`kCGSEventWindowOrderChanged`), matching Codex's `WindowOrderingObserver`.
+  static let windowOrderChangedEvent: UInt32 = 808
+
+  private static let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+  private static let skyLightHandle: UnsafeMutableRawPointer? = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+  private static let hiServicesHandle: UnsafeMutableRawPointer? = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices", RTLD_LAZY)
+
+  private static func lookup(_ name: String, in handle: UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer? {
+    dlsym(rtldDefault, name) ?? handle.flatMap { dlsym($0, name) }
+  }
+
+  private static let mainConnectionIDFn: MainConnectionIDFn? =
+    (lookup("CGSMainConnectionID", in: skyLightHandle) ?? lookup("SLSMainConnectionID", in: skyLightHandle))
+      .map { unsafeBitCast($0, to: MainConnectionIDFn.self) }
+
+  private static let disableUpdateFn: DisableUpdateFn? =
+    (lookup("CGSDisableUpdate", in: skyLightHandle) ?? lookup("SLSDisableUpdate", in: skyLightHandle))
+      .map { unsafeBitCast($0, to: DisableUpdateFn.self) }
+
+  private static let reenableUpdateFn: ReenableUpdateFn? =
+    (lookup("CGSReenableUpdate", in: skyLightHandle) ?? lookup("SLSReenableUpdate", in: skyLightHandle))
+      .map { unsafeBitCast($0, to: ReenableUpdateFn.self) }
+
+  private static let registerNotifyFn: RegisterNotifyFn? =
+    (lookup("SLSRegisterConnectionNotifyProc", in: skyLightHandle) ?? lookup("CGSRegisterConnectionNotifyProc", in: skyLightHandle))
+      .map { unsafeBitCast($0, to: RegisterNotifyFn.self) }
+
+  private static let removeNotifyFn: RemoveNotifyFn? =
+    (lookup("SLSRemoveConnectionNotifyProc", in: skyLightHandle) ?? lookup("CGSRemoveConnectionNotifyProc", in: skyLightHandle))
+      .map { unsafeBitCast($0, to: RemoveNotifyFn.self) }
+
+  private static let requestWindowNotificationsFn: RequestWindowNotificationsFn? =
+    lookup("SLSRequestNotificationsForWindows", in: skyLightHandle)
+      .map { unsafeBitCast($0, to: RequestWindowNotificationsFn.self) }
+
+  private static let getProcessForPIDFn: GetProcessForPIDFn? =
+    lookup("GetProcessForPID", in: hiServicesHandle)
+      .map { unsafeBitCast($0, to: GetProcessForPIDFn.self) }
+
+  private static let setDesiresAttentionFn: SetDesiresAttentionFn? =
+    (lookup("CPSSetApplicationDesiresAttention", in: skyLightHandle) ?? lookup("CPSSetApplicationDesiresAttention", in: hiServicesHandle))
+      .map { unsafeBitCast($0, to: SetDesiresAttentionFn.self) }
+
+  static func mainConnectionID() -> Int32 {
+    mainConnectionIDFn?() ?? 0
+  }
+
+  /// Thread-safe one-shot guard ensuring `CGSReenableUpdate` is called at most once and never missed.
+  private final class FreezeGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private let cid: Int32
+    private var active = true
+
+    init(cid: Int32) { self.cid = cid }
+
+    func reenable() {
+      lock.lock()
+      let shouldReenable = active
+      active = false
+      lock.unlock()
+      if shouldReenable {
+        _ = WindowServerSPI.reenableUpdateFn?(cid)
+      }
+    }
+  }
+
+  /// Freezes WindowServer compositing (`CGSDisableUpdate`) for the duration of `body` and
+  /// guarantees `CGSReenableUpdate` runs on exit or after `maxDuration` seconds, preventing
+  /// transient window flashes during synthetic activation and `AXRaise`.
+  static func withFrozenUpdates<T>(maxDuration: TimeInterval = 0.5, _ body: () async throws -> T) async rethrows -> T {
+    guard let disable = disableUpdateFn, reenableUpdateFn != nil else {
+      return try await body()
+    }
+    let cid = mainConnectionID()
+    guard cid != 0, disable(cid) == 0 else {
+      return try await body()
+    }
+    let guardToken = FreezeGuard(cid: cid)
+    DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + max(0.05, min(maxDuration, 0.85))) {
+      guardToken.reenable()
+    }
+    defer { guardToken.reenable() }
+    return try await body()
+  }
+
+  /// Suppresses Dock bounce / attention-seeking for `pid` when available.
+  static func suppressAttention(for pid: pid_t) {
+    guard let getPSN = getProcessForPIDFn, let setAttention = setDesiresAttentionFn else { return }
+    var psn = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: 0)
+    guard getPSN(pid, &psn) == 0 else { return }
+    _ = setAttention(&psn, false)
+  }
+
+  /// Fast O(1) owner PID lookup for a specific `CGWindowID`.
+  static func windowOwner(for windowId: CGWindowID) -> pid_t? {
+    guard windowId != 0,
+          let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowId) as? [[String: Any]],
+          let first = list.first,
+          let owner = (first[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+    else { return nil }
+    return owner
+  }
+
+  /// Returns `pid`'s focused window, falling back to `AXMainWindow` when `AXFocusedWindow` is absent.
+  static func frontmostWindowElement(of pid: pid_t) -> AXUIElement? {
+    if let focused = Ax.focusedWindow(of: pid) { return focused }
+    guard let value = Ax.copyAttribute(Ax.application(pid), "AXMainWindow").value,
+          CFGetTypeID(value) == AXUIElementGetTypeID()
+    else { return nil }
+    return unsafeBitCast(value, to: AXUIElement.self)
+  }
+
+  /// Returns all current on-screen window IDs owned by `pid`.
+  static func windowIDs(for pid: pid_t) -> [CGWindowID] {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+      return []
+    }
+    return list.compactMap { entry in
+      guard let owner = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+            owner == pid,
+            let number = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+      else { return nil }
+      return number
+    }
+  }
+
+  // MARK: - SkyLight Event 808 Window-Order Observer Registry
+
+  private struct OrderEntry {
+    var pid: pid_t
+    var windows: Set<CGWindowID>
+    var handler: @Sendable () -> Void
+  }
+
+  private static let orderLock = NSLock()
+  private static var nextOrderToken: UInt64 = 1
+  private static var orderEntries: [UInt64: OrderEntry] = [:]
+  private static var orderNotifyRegistered = false
+
+  private static let orderNotifyCallback: NotifyProc = { event, data, dataLength, _, _ in
+    guard event == WindowServerSPI.windowOrderChangedEvent else { return }
+    var changedWindow: CGWindowID?
+    if let data, dataLength >= MemoryLayout<CGWindowID>.size {
+      changedWindow = data.load(as: CGWindowID.self)
+    }
+    var handlers: [@Sendable () -> Void] = []
+    orderLock.lock()
+    for entry in orderEntries.values {
+      if let wid = changedWindow {
+        if entry.windows.contains(wid) || entry.windows.isEmpty {
+          handlers.append(entry.handler)
+        }
+      } else {
+        handlers.append(entry.handler)
+      }
+    }
+    orderLock.unlock()
+    for handler in handlers { handler() }
+  }
+
+  private static func syncObservedWindowsLocked(cid: Int32) {
+    guard let request = requestWindowNotificationsFn else { return }
+    let merged = Array(orderEntries.values.reduce(into: Set<CGWindowID>()) { $0.formUnion($1.windows) })
+    if merged.isEmpty {
+      _ = request(cid, nil, 0)
+    } else {
+      merged.withUnsafeBufferPointer { buf in
+        _ = request(cid, buf.baseAddress, Int32(buf.count))
+      }
+    }
+  }
+
+  /// Registers a SkyLight event-808 callback for `windows` of `pid`. Returns a token (0 if unavailable).
+  static func registerWindowOrdering(pid: pid_t, windows: [CGWindowID], handler: @escaping @Sendable () -> Void) -> UInt64 {
+    guard let register = registerNotifyFn else { return 0 }
+    let cid = mainConnectionID()
+    guard cid != 0 else { return 0 }
+    orderLock.lock()
+    defer { orderLock.unlock() }
+    if !orderNotifyRegistered {
+      guard register(cid, orderNotifyCallback, windowOrderChangedEvent, nil) == 0 else { return 0 }
+      orderNotifyRegistered = true
+    }
+    let token = nextOrderToken
+    nextOrderToken += 1
+    orderEntries[token] = OrderEntry(pid: pid, windows: Set(windows), handler: handler)
+    syncObservedWindowsLocked(cid: cid)
+    return token
+  }
+
+  static func updateWindowOrdering(token: UInt64, windows: [CGWindowID]) {
+    guard token != 0 else { return }
+    let cid = mainConnectionID()
+    guard cid != 0 else { return }
+    orderLock.lock()
+    defer { orderLock.unlock() }
+    guard var entry = orderEntries[token] else { return }
+    entry.windows = Set(windows)
+    orderEntries[token] = entry
+    syncObservedWindowsLocked(cid: cid)
+  }
+
+  static func unregisterWindowOrdering(token: UInt64) {
+    guard token != 0 else { return }
+    let cid = mainConnectionID()
+    orderLock.lock()
+    defer { orderLock.unlock() }
+    orderEntries.removeValue(forKey: token)
+    if cid != 0 {
+      syncObservedWindowsLocked(cid: cid)
+      if orderEntries.isEmpty, orderNotifyRegistered {
+        _ = removeNotifyFn?(cid, orderNotifyCallback, windowOrderChangedEvent, nil)
+        orderNotifyRegistered = false
+      }
+    }
+  }
+}
+
+/// Continuous background z-order guard matching Codex's `WindowOrderingObserver`.
+/// Listens for SkyLight window-order changes (event `808`) on the target app's windows AND
+/// `AXObserver` window/sheet/menu notifications on `pid`. Whenever a background target window
+/// pops above the user's frontmost app's focused window, immediately calls `AXRaise` on the
+/// user's focused window and suppresses Dock attention bounce.
+@MainActor
+final class WindowOrderingObserver {
+  private final class AXBox {
+    weak var observer: WindowOrderingObserver?
+    init(observer: WindowOrderingObserver) { self.observer = observer }
+  }
+
+  private final class Coalescer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var scheduled = false
+
+    func claim() -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      if scheduled { return false }
+      scheduled = true
+      return true
+    }
+
+    func finish() {
+      lock.lock()
+      scheduled = false
+      lock.unlock()
+    }
+  }
+
+  let pid: pid_t
+  private let onMenuOpened: (() -> Void)?
+  private let onMenuClosed: (() -> Void)?
+  private var slsToken: UInt64 = 0
+  private var axObserver: AXObserver?
+  private var axSource: CFRunLoopSource?
+  private var axBox: Unmanaged<AXBox>?
+  private let coalescer = Coalescer()
+  private var lastRaiseUptime: Double = 0
+  private(set) var isRunning = false
+
+  init(pid: pid_t, onMenuOpened: (() -> Void)? = nil, onMenuClosed: (() -> Void)? = nil) {
+    self.pid = pid
+    self.onMenuOpened = onMenuOpened
+    self.onMenuClosed = onMenuClosed
+  }
+
+  func start() {
+    guard !isRunning else {
+      refreshObservedWindows()
+      return
+    }
+    isRunning = true
+    let initialWindows = WindowServerSPI.windowIDs(for: pid)
+    let coalescer = self.coalescer
+    slsToken = WindowServerSPI.registerWindowOrdering(pid: pid, windows: initialWindows) { [weak self] in
+      guard coalescer.claim() else { return }
+      Task { @MainActor [weak self] in
+        defer { coalescer.finish() }
+        self?.handleWindowOrderEvent()
+      }
+    }
+    startAXObserver()
+  }
+
+  func refreshObservedWindows() {
+    guard slsToken != 0 else { return }
+    WindowServerSPI.updateWindowOrdering(token: slsToken, windows: WindowServerSPI.windowIDs(for: pid))
+  }
+
+  func stop() {
+    isRunning = false
+    if slsToken != 0 {
+      WindowServerSPI.unregisterWindowOrdering(token: slsToken)
+      slsToken = 0
+    }
+    if let axSource {
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), axSource, .commonModes)
+      CFRunLoopSourceInvalidate(axSource)
+      self.axSource = nil
+    }
+    axObserver = nil
+    if let axBox {
+      axBox.takeUnretainedValue().observer = nil
+      axBox.release()
+      self.axBox = nil
+    }
+  }
+
+  deinit {
+    if slsToken != 0 {
+      WindowServerSPI.unregisterWindowOrdering(token: slsToken)
+    }
+    if let axSource {
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), axSource, .commonModes)
+      CFRunLoopSourceInvalidate(axSource)
+    }
+    if let axBox {
+      axBox.takeUnretainedValue().observer = nil
+      axBox.release()
+    }
+  }
+
+  private func startAXObserver() {
+    var created: AXObserver?
+    guard AXObserverCreate(pid, WindowOrderingObserver.axCallback, &created) == .success, let observer = created else { return }
+    let appElement = Ax.application(pid)
+    let retained = Unmanaged.passRetained(AXBox(observer: self))
+    let notifications = [
+      kAXWindowCreatedNotification,
+      kAXSheetCreatedNotification,
+      "AXMenuOpened",
+      "AXMenuClosed",
+    ]
+    var registeredAny = false
+    for name in notifications {
+      let status = AXObserverAddNotification(observer, appElement, name as CFString, retained.toOpaque())
+      if status == .success || status == .notificationAlreadyRegistered {
+        registeredAny = true
+      }
+    }
+    guard registeredAny else {
+      retained.release()
+      return
+    }
+    let source = AXObserverGetRunLoopSource(observer)
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    axObserver = observer
+    axSource = source
+    axBox = retained
+  }
+
+  private static let axCallback: AXObserverCallback = { _, _, notification, refcon in
+    guard let refcon else { return }
+    let box = Unmanaged<AXBox>.fromOpaque(refcon).takeUnretainedValue()
+    let name = notification as String
+    MainActor.assumeIsolated {
+      box.observer?.handleAXNotification(name)
+    }
+  }
+
+  private func handleAXNotification(_ name: String) {
+    guard isRunning else { return }
+    switch name {
+    case kAXWindowCreatedNotification, kAXSheetCreatedNotification:
+      refreshObservedWindows()
+      ensureTargetStaysBehindFrontmost()
+    case "AXMenuOpened":
+      refreshObservedWindows()
+      ensureTargetStaysBehindFrontmost()
+      onMenuOpened?()
+    case "AXMenuClosed":
+      onMenuClosed?()
+    default:
+      break
+    }
+  }
+
+  private func handleWindowOrderEvent() {
+    guard isRunning else { return }
+    ensureTargetStaysBehindFrontmost()
+  }
+
+  /// Ensures no window of `pid` sits above the user's frontmost app's focused window while `pid`
+  /// is not genuinely the frontmost application.
+  @discardableResult
+  func ensureTargetStaysBehindFrontmost() -> Bool {
+    guard let frontApp = NSWorkspace.shared.frontmostApplication else { return false }
+    let frontPid = frontApp.processIdentifier
+    guard frontPid != pid else { return false }
+    WindowServerSPI.suppressAttention(for: pid)
+    guard let frontWindow = WindowServerSPI.frontmostWindowElement(of: frontPid),
+          let frontWindowId = Ax.windowNumber(of: frontWindow)
+    else { return false }
+    guard Settle.covered(Settle.onScreen(), user: frontWindowId, by: pid) else { return false }
+    let now = ProcessInfo.processInfo.systemUptime
+    guard now - lastRaiseUptime >= 0.015 else { return false }
+    lastRaiseUptime = now
+    return AXUIElementPerformAction(frontWindow, "AXRaise" as CFString) == .success
+  }
+}
+
+/// Thread-safe state shared with active per-PID menu-dismissal suppression mouse taps.
+private final class MenuDismissalState: @unchecked Sendable {
+  private let lock = NSLock()
+  private var deadline: Date
+  private var allowedPids: Set<pid_t>
+
+  init(deadline: Date, allowedPids: Set<pid_t>) {
+    self.deadline = deadline
+    self.allowedPids = allowedPids
+  }
+
+  func extend(deadline: Date, adding pid: pid_t?) {
+    lock.lock()
+    if deadline > self.deadline { self.deadline = deadline }
+    if let pid { allowedPids.insert(pid) }
+    lock.unlock()
+  }
+
+  func snapshot() -> (deadline: Date, allowedPids: Set<pid_t>) {
+    lock.lock()
+    defer { lock.unlock() }
+    return (deadline, allowedPids)
+  }
+}
+
 /// What FreeSky told one app about being in front, kept for as long as the process that posts events
 /// lives. It is Codex's `SyntheticAppFocusEnforcer`: an app that believes it is in front takes menu
 /// shortcuts, and clicks on text views, as an app in front does, and it is never really brought there.
@@ -11,6 +452,9 @@ import CoreGraphics
 /// - `isActive`: the app really is the frontmost one.
 @MainActor
 final class AppFocus {
+  /// The 9 mouse event types intercepted by Codex's `SystemFocusStealPreventer.startSuppressingMenuDismissalEvents`.
+  static let menuDismissalMouseTypes: [UInt64] = [1, 2, 6, 3, 4, 7, 25, 26, 27]
+
   let pid: pid_t
   private(set) var believesActive: Bool
   private(set) var believesFocus: Bool
@@ -24,8 +468,13 @@ final class AppFocus {
   /// What the app is really told.
   private var toldTap: ProcessTap?
   private var focusToken: UUID?
+  /// Continuous background z-order observer (SkyLight event 808 + AXWindowCreated/AXSheetCreated/AXMenuOpened).
+  private var orderingObserver: WindowOrderingObserver?
   /// Deadline while popup menu dismissal suppression is active for this app.
   private var menuSuppressionUntil: Date?
+  private var menuSuppressionState: MenuDismissalState?
+  private var menuDismissalTaps: [pid_t: ProcessTap] = [:]
+  private var menuSuppressionTimer: Task<Void, Never>?
 
   /// - Parameter watching: Whether the taps are made that watch what the user and the window server do.
   ///   A test has no run loop to serve them.
@@ -59,7 +508,8 @@ final class AppFocus {
   }
 
   func stop() {
-    menuSuppressionUntil = nil
+    stopMenuDismissalSuppression()
+    stopWindowOrderingObserver()
     stopClickWatch()
     toldTap?.stop()
     toldTap = nil
@@ -67,9 +517,12 @@ final class AppFocus {
       focusToken = nil
       FocusStealPreventer.shared.stopPreventingFocusStealing(token: token)
     }
+    if watching { AppFocuses.syncHeldBackgroundPids() }
   }
 
   deinit {
+    menuSuppressionTimer?.cancel()
+    for tap in menuDismissalTaps.values { tap.stop() }
     if let tapSource {
       CFRunLoopRemoveSource(CFRunLoopGetMain(), tapSource, .commonModes)
       CFRunLoopSourceInvalidate(tapSource)
@@ -88,25 +541,113 @@ final class AppFocus {
     if let focusToken { FocusStealPreventer.shared.stopPreventingFocusStealing(token: focusToken) }
   }
 
+  /// Whether a continuous `WindowOrderingObserver` is currently active for `pid`.
+  var isObservingWindowOrder: Bool { orderingObserver?.isRunning == true }
+
+  /// Starts the continuous `WindowOrderingObserver` for `pid` when watching a background app.
+  func startWindowOrderingObserverIfNeeded() {
+    guard watching, !isActive else { return }
+    if let existing = orderingObserver {
+      existing.start()
+      return
+    }
+    let observer = WindowOrderingObserver(
+      pid: pid,
+      onMenuOpened: nil,
+      onMenuClosed: { [weak self] in
+        self?.stopMenuDismissalSuppression()
+      }
+    )
+    observer.start()
+    orderingObserver = observer
+  }
+
+  /// Stops the continuous `WindowOrderingObserver` if running.
+  func stopWindowOrderingObserver() {
+    orderingObserver?.stop()
+    orderingObserver = nil
+  }
+
   /// Whether popup menu dismissal suppression is currently active. Automatically expires once
   /// the deadline passes or when the app becomes genuinely frontmost.
   var isMenuDismissalSuppressed: Bool {
     guard !isActive, let until = menuSuppressionUntil else { return false }
     if Date() < until { return true }
-    menuSuppressionUntil = nil
+    stopMenuDismissalSuppression()
     return false
   }
 
-  /// Suppresses spurious background deactivation and extra titlebar activation clicks while a
-  /// popup menu is open in this app, so follow-up actions do not dismiss the menu.
-  func suppressMenuDismissal(for seconds: TimeInterval = 5.0) {
+  /// Stops any active per-PID menu-dismissal mouse taps and clears the suppression timer/deadline.
+  func stopMenuDismissalSuppression() {
+    menuSuppressionUntil = nil
+    menuSuppressionState = nil
+    menuSuppressionTimer?.cancel()
+    menuSuppressionTimer = nil
+    for tap in menuDismissalTaps.values { tap.stop() }
+    menuDismissalTaps.removeAll()
+  }
+
+  /// Suppresses spurious background deactivation, extra titlebar activation clicks, AND installs
+  /// Codex-style active per-PID `CGEventTapCreateForPid` mouse taps on `pid` (and `menuPid` if
+  /// distinct) for the 9 mouse event types, dropping mouse events aimed at other apps' windows so
+  /// user clicks elsewhere never dismiss the background popup menu.
+  func suppressMenuDismissal(for seconds: TimeInterval = 5.0, menuPid: pid_t? = nil) {
     guard seconds > 0, !isActive else {
-      menuSuppressionUntil = nil
+      stopMenuDismissalSuppression()
       return
     }
     let deadline = Date().addingTimeInterval(seconds)
-    if let existing = menuSuppressionUntil, existing > deadline { return }
+    if let existing = menuSuppressionUntil, existing > deadline {
+      if let menuPid, menuPid != pid, watching {
+        installMenuDismissalTap(for: menuPid, deadline: existing)
+      }
+      return
+    }
     menuSuppressionUntil = deadline
+    guard watching else { return }
+    let allowed: Set<pid_t> = menuPid.map { [$0, pid] } ?? [pid]
+    if let state = menuSuppressionState {
+      state.extend(deadline: deadline, adding: menuPid)
+    } else {
+      menuSuppressionState = MenuDismissalState(deadline: deadline, allowedPids: allowed)
+    }
+    installMenuDismissalTap(for: pid, deadline: deadline)
+    if let menuPid, menuPid != pid {
+      installMenuDismissalTap(for: menuPid, deadline: deadline)
+    }
+    menuSuppressionTimer?.cancel()
+    let waitNs = UInt64(max(0.05, seconds) * 1_000_000_000)
+    menuSuppressionTimer = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: waitNs)
+      guard !Task.isCancelled, let self else { return }
+      if let until = self.menuSuppressionUntil, Date() >= until {
+        self.stopMenuDismissalSuppression()
+      }
+    }
+  }
+
+  private func installMenuDismissalTap(for tapPid: pid_t, deadline: Date) {
+    guard menuDismissalTaps[tapPid] == nil, let state = menuSuppressionState else { return }
+    state.extend(deadline: deadline, adding: tapPid)
+    let tap = ProcessTap(pid: tapPid, types: AppFocus.menuDismissalMouseTypes, place: .headInsertEventTap, active: true) { [weak self] _, event in
+      guard !SynthesizedEvent.isOwnEvent(event) else { return true }
+      let snap = state.snapshot()
+      if Date() >= snap.deadline {
+        Task { @MainActor [weak self] in self?.stopMenuDismissalSuppression() }
+        return true
+      }
+      let wid = CGWindowID(truncatingIfNeeded: event.getIntegerValueField(SynthesizedEvent.field(51)))
+      let ownerPid: pid_t?
+      if wid != 0 {
+        ownerPid = WindowServerSPI.windowOwner(for: wid)
+      } else {
+        let targetPid = Int32(truncatingIfNeeded: event.getIntegerValueField(SynthesizedEvent.field(40)))
+        ownerPid = targetPid > 0 ? targetPid : SessionGuard.windowOwner(at: event.location)
+      }
+      guard let ownerPid else { return true }
+      return snap.allowedPids.contains(ownerPid)
+    }
+    if let tap { menuDismissalTaps[tapPid] = tap }
   }
 
   /// Makes the app believe it is in front and has the keyboard, as Codex's `enforceActiveState(for:)`.
@@ -118,6 +659,10 @@ final class AppFocus {
   @discardableResult
   func enforce(window: SynthesizedEvent.Window?, point: CGPoint?) throws -> Bool {
     if believesFocus { return false }
+    if watching, !isActive {
+      startWindowOrderingObserverIfNeeded()
+      WindowServerSPI.suppressAttention(for: pid)
+    }
     if believesActive {
       send(pid, try SynthesizedEvent.keyFocusReturned())
     } else {
@@ -138,7 +683,8 @@ final class AppFocus {
   /// open menu stays open across transient follow-up actions.
   func deactivate(force: Bool = false) throws {
     if !force, isMenuDismissalSuppressed { return }
-    menuSuppressionUntil = nil
+    stopMenuDismissalSuppression()
+    stopWindowOrderingObserver()
     let liveActive = watching && (NSRunningApplication(processIdentifier: pid)?.isActive == true)
     if believesActive, !isActive, !liveActive { send(pid, try SynthesizedEvent.appDeactivated()) }
     believesActive = false
@@ -156,7 +702,10 @@ final class AppFocus {
   /// so nothing is left of what FreeSky told it.
   func frontmostChanged(active: Bool) {
     if active || isActive {
-      menuSuppressionUntil = nil
+      stopMenuDismissalSuppression()
+    }
+    if active {
+      stopWindowOrderingObserver()
     }
     if isActive, !active {
       believesActive = false
@@ -182,6 +731,8 @@ final class AppFocus {
   private func watchClicks() {
     guard watching else { return }
     if believesActive, !isActive {
+      startWindowOrderingObserverIfNeeded()
+      AppFocuses.syncHeldBackgroundPids()
       guard tap == nil else { return }
       let mask: CGEventMask = [CGEventType.leftMouseDown, .rightMouseDown, .otherMouseDown].reduce(0) { $0 | 1 << $1.rawValue }
       let retained = Unmanaged.passRetained(ClickBox(focus: self))
@@ -205,6 +756,8 @@ final class AppFocus {
       clickBox = retained
     } else {
       stopClickWatch()
+      stopWindowOrderingObserver()
+      AppFocuses.syncHeldBackgroundPids()
     }
   }
 
@@ -229,13 +782,11 @@ final class AppFocus {
   }
 
   /// A mouse event of the user's on its way to some app. One that actually lands on a visible window of
-  /// `pid` (not covered by another app's window, and not posted by FreeSky itself) brings `pid` to the
-  /// front for real. The event itself is never changed.
+  /// `pid` (not covered by another app's window, and not posted by any FreeSky process) deactivates
+  /// synthetic focus first and brings `pid` to the front for real. The event itself is never changed.
   fileprivate func clicked(_ event: CGEvent) {
-    // Fields 41 and 40: the process the event comes from and the one it is for.
-    let sourcePid = event.getIntegerValueField(SynthesizedEvent.field(41))
+    guard !SynthesizedEvent.isOwnEvent(event) else { return }
     let targetPid = event.getIntegerValueField(SynthesizedEvent.field(40))
-    guard sourcePid != Int64(getpid()) else { return }
     let hitsTarget: Bool
     if targetPid > 0 {
       hitsTarget = targetPid == Int64(pid)
@@ -244,6 +795,7 @@ final class AppFocus {
       hitsTarget = Apps.shownWindows(pid: pid).contains { $0.id == hitWindow }
     }
     guard hitsTarget, let app = NSRunningApplication(processIdentifier: pid) else { return }
+    try? deactivate(force: true)
     _ = AppFocuses.activate(app)
   }
 }
@@ -485,17 +1037,16 @@ extension AppFocus {
   }
 
   /// Lets what the enforcement started settle, as Codex's `safelyEnforceActiveState(for:)` does before
-  /// the click that needs the belief is sent. The app is given a second to say it is in front. The
+  /// an action that needs the belief is sent. The app is given a second to say it is in front. The
   /// window that has the keyboard in the app that is really in front is noted, and put back in front
-  /// should a window of this app have come over it. Meanwhile two taps listen: the app in front for
-  /// notices that an activation or a gesture is going on, this app for keys and flag changes that macOS
-  /// routed to it, which are then also given to the app in front. The click follows once the app in
-  /// front has been left alone for a tenth of a second. Another app coming to the front meanwhile, or
-  /// two seconds passing, ends it without a click; this app coming to the front for real has the front
-  /// given back to the app that had it. Says whether the user's window was put back.
-  ///
-  /// Not taken from Codex: `CGSDisableUpdate` around the second notice, which freezes the drawing of
-  /// the calling process's own windows, and FreeSky has none.
+  /// should a window of this app come over it (repeatedly if the target app pops a window more than
+  /// once). Meanwhile two taps listen: the app in front for notices that an activation or a gesture
+  /// is going on, this app for keys and flag changes that macOS routed to it, which are then also
+  /// given to the app in front. The action follows once the app in front has been left alone for a
+  /// tenth of a second. Another app coming to the front meanwhile, or two seconds passing, ends it;
+  /// this app coming to the front for real has the front given back to the app that had it (rate-limited
+  /// via `NSRunningApplication.activate(options: [])` + `AXRaise`, never spamming LaunchServices).
+  /// Says whether the user's window was put back.
   @discardableResult
   func settle(_ given: Surroundings? = nil) async throws -> Bool {
     let s = given ?? surroundings()
@@ -510,31 +1061,46 @@ extension AppFocus {
     let watching = front == pid ? nil : s.watch()
     defer { watching?.stop() }
     var raised = false
+    var lastRaisedAt: Double?
+    var lastPutBackAt: Double?
     while true {
-      guard s.now() - since < Settle.Timing.limit else { throw SettleFailure.notQuiet }
+      let now = s.now()
+      guard now - since < Settle.Timing.limit else { throw SettleFailure.notQuiet }
       let current = s.frontmost()
       if let current, let front, current == pid, front != pid {
-        // The user brought this app to the front in the middle of it. The front goes back to the app that had it.
+        // The target app came to the front during synthetic activation. Restore the front app
+        // cleanly without spamming activation on every 10ms poll tick.
         s.forgetActivity()
-        guard s.putFrontBack(front) else { throw SettleFailure.notRestored(pid: front) }
+        if lastPutBackAt == nil || now - lastPutBackAt! >= 0.15 {
+          guard s.putFrontBack(front) else { throw SettleFailure.notRestored(pid: front) }
+          lastPutBackAt = now
+        }
         try await s.pause()
         continue
       }
+      lastPutBackAt = nil
       if let front {
         guard let current, current == front else { throw SettleFailure.frontChanged(pid: current) }
       } else if let current, current != pid {
         throw SettleFailure.frontChanged(pid: current)
       }
-      if let user, !raised, user.covered() {
-        try user.raise()
-        raised = true
+      if let user {
+        if user.covered() {
+          if lastRaisedAt == nil || now - lastRaisedAt! >= 0.08 {
+            try user.raise()
+            raised = true
+            lastRaisedAt = now
+          }
+        } else {
+          lastRaisedAt = nil
+        }
       }
-      if try s.believes() == false, s.now() - since < Settle.Timing.takes {
+      if try s.believes() == false, now - since < Settle.Timing.takes {
         // Told, and not yet taken: the app has the rest of the second.
         try await s.pause()
         continue
       }
-      if let last = s.activity(), s.now() - last < Settle.Timing.quiet {
+      if let last = s.activity(), now - last < Settle.Timing.quiet {
         try await s.pause()
         continue
       }
@@ -564,13 +1130,12 @@ extension AppFocus {
           if Settle.inFlux(type.rawValue, subtype: subtype) { activity.saw() }
           return true
         }
-        let own = getpid()
         // Keys meant for this app while settling: redirect them to the app that really has the
         // front without letting them also reach `pid`, unless FocusStealPreventer is already
         // redirecting keys for `pid` (so they are never duplicated).
         let routed = ProcessTap(pid: pid, types: Settle.routedTypes, active: true) { _, event in
           guard
-            event.getIntegerValueField(SynthesizedEvent.field(41)) != Int64(own),
+            !SynthesizedEvent.isOwnEvent(event),
             event.getIntegerValueField(SynthesizedEvent.field(40)) == Int64(pid),
             !FocusStealPreventer.shared.isRedirecting(target: pid)
           else { return true }
@@ -582,7 +1147,7 @@ extension AppFocus {
       activity: { activity.read() },
       forgetActivity: { activity.forget() },
       userWindow: { owner in
-        guard let element = Ax.focusedWindow(of: owner), let number = Ax.windowNumber(of: element) else { return nil }
+        guard let element = WindowServerSPI.frontmostWindowElement(of: owner), let number = Ax.windowNumber(of: element) else { return nil }
         return (
           covered: { Settle.covered(Settle.onScreen(), user: number, by: pid) },
           raise: {
@@ -591,7 +1156,15 @@ extension AppFocus {
           }
         )
       },
-      putFrontBack: { owner in NSRunningApplication(processIdentifier: owner).map(AppFocuses.activate) ?? false }
+      putFrontBack: { owner in
+        guard let frontApp = NSRunningApplication(processIdentifier: owner) else { return false }
+        let ok = frontApp.activate(options: [])
+        if let element = WindowServerSPI.frontmostWindowElement(of: owner) {
+          _ = AXUIElementPerformAction(element, "AXRaise" as CFString)
+        }
+        WindowServerSPI.suppressAttention(for: pid)
+        return ok
+      }
     )
   }
 }
@@ -990,6 +1563,7 @@ final class FocusStealPreventer {
 
   /// A key on its way to an app FreeSky works in. Says whether it goes on.
   private func keys(_ type: CGEventType, _ event: CGEvent) -> Bool {
+    guard !SynthesizedEvent.isOwnEvent(event) else { return true }
     guard let target = KeyFocus.redirected(
       target: Int32(truncatingIfNeeded: event.getIntegerValueField(SynthesizedEvent.field(40))),
       source: Int32(truncatingIfNeeded: event.getIntegerValueField(SynthesizedEvent.field(41))),
@@ -1136,14 +1710,24 @@ enum AppFocuses {
   }
 
   /// Tells every app that still believes it is in front, and is not, that it stopped, and stops all
-  /// installed event taps.
+  /// installed event taps and window-ordering observers.
   static func releaseAll() {
-    for focus in items.values {
+    let existing = Array(items.values)
+    items.removeAll()
+    for focus in existing {
       try? focus.deactivate(force: true)
       focus.stop()
     }
-    items.removeAll()
     FocusStealPreventer.shared.stopAll()
+    SessionGuard.shared.updateHeldBackgroundPids([])
+  }
+
+  /// Syncs currently held background-activated PIDs into `SessionGuard` so continuous user
+  /// intervention monitoring stays active while any background app is held, and tears down
+  /// automatically once none remain.
+  static func syncHeldBackgroundPids() {
+    let held = Set(items.values.compactMap { ($0.believesActive && !$0.isActive) ? $0.pid : nil })
+    SessionGuard.shared.updateHeldBackgroundPids(held)
   }
 
   /// Clean shutdown before `exit()`: deactivates any held apps, tears down all event taps so
@@ -1182,22 +1766,27 @@ enum AppFocuses {
 
 // MARK: - Global Escape Abort & User Takeover Detection
 
-/// Guards active FreeSky actions against user Escape emergency abort (`userStoppedSession`) and
-/// user takeover of a background-controlled app (`userIntervened`).
+/// Guards active FreeSky actions and continuously monitors background-held apps against user Escape
+/// emergency abort (`userStoppedSession`) and user takeover (`userIntervened`, with 150ms debounce).
 ///
-/// Installs a lightweight `.listenOnly` session event tap ONLY while an action is running (when
-/// enabled by `UiConfig`) and tears it down immediately in `endAction()` / `stop()` so there is
-/// zero idle tap overhead and zero exit stall.
+/// Keeps a lightweight `.listenOnly` session event tap alive while an action is running OR while
+/// any background `AppFocus` is held (when enabled by `UiConfig`), and tears it down completely when
+/// no held apps remain or in `AppFocuses.shutdown()` so there is zero exit stall.
 @MainActor
 final class SessionGuard {
   static let shared = SessionGuard()
+
+  /// Debounce window (in seconds) for coalescing real user input events into `userIntervened`.
+  static let interventionDebounce: TimeInterval = 0.15
 
   private final class State: @unchecked Sendable {
     let lock = NSLock()
     var activePid: pid_t?
     var activeForeground = false
+    var heldPids: Set<pid_t> = []
     var aborted = false
-    var intervenedPids: Set<pid_t> = []
+    /// Maps an intervened PID to its debounce deadline (`systemUptime`).
+    var intervenedDeadlines: [pid_t: Double] = [:]
     var escEnabled = true
     var interventionEnabled = true
     var port: CFMachPort?
@@ -1212,10 +1801,23 @@ final class SessionGuard {
 
   var hasActiveTap: Bool { tap != nil }
 
+  func isIntervened(pid: pid_t) -> Bool {
+    state.lock.lock()
+    defer { state.lock.unlock() }
+    return state.intervenedDeadlines[pid] != nil
+  }
+
+  func updateHeldBackgroundPids(_ pids: Set<pid_t>) {
+    state.lock.lock()
+    state.heldPids = pids
+    state.lock.unlock()
+    reconcileTap()
+  }
+
   func beginAction(pid: pid_t, foreground: Bool, config: UiConfig) throws {
     state.lock.lock()
-    let wasIntervened = state.intervenedPids.contains(pid)
-    if !wasIntervened {
+    let deadline = state.intervenedDeadlines[pid]
+    if deadline == nil {
       state.aborted = false
       state.activePid = pid
       state.activeForeground = foreground
@@ -1223,24 +1825,21 @@ final class SessionGuard {
       state.interventionEnabled = config.detectUserIntervention
     }
     state.lock.unlock()
-    if wasIntervened {
+    if let deadline {
+      let remaining = max(0.0, deadline - ProcessInfo.processInfo.systemUptime)
       throw FreeSkyError(
         .userIntervened,
         "The user interacted with the target app; call get_app_state to resume control.",
-        details: ["pid": Int(pid)]
+        details: ["pid": Int(pid), "requires_requery": true, "seconds_remaining": remaining]
       )
     }
-    if config.escToAbort || config.detectUserIntervention {
-      startTapIfNeeded()
-    } else {
-      stopTap()
-    }
+    reconcileTap()
   }
 
   func check(pid: pid_t) throws {
     state.lock.lock()
     let isAborted = state.aborted
-    let isIntervened = state.intervenedPids.contains(pid)
+    let deadline = state.intervenedDeadlines[pid]
     state.lock.unlock()
     if isAborted {
       throw FreeSkyError(
@@ -1249,11 +1848,12 @@ final class SessionGuard {
         details: ["pid": Int(pid)]
       )
     }
-    if isIntervened {
+    if let deadline {
+      let remaining = max(0.0, deadline - ProcessInfo.processInfo.systemUptime)
       throw FreeSkyError(
         .userIntervened,
         "The user took over the target app while FreeSky was controlling it; call get_app_state to resume.",
-        details: ["pid": Int(pid)]
+        details: ["pid": Int(pid), "requires_requery": true, "seconds_remaining": remaining]
       )
     }
   }
@@ -1263,7 +1863,7 @@ final class SessionGuard {
     state.activePid = nil
     state.activeForeground = false
     state.lock.unlock()
-    stopTap()
+    reconcileTap()
   }
 
   func abortNow() {
@@ -1275,7 +1875,7 @@ final class SessionGuard {
 
   func clearIntervention(for pid: pid_t) {
     state.lock.lock()
-    state.intervenedPids.remove(pid)
+    state.intervenedDeadlines.removeValue(forKey: pid)
     state.lock.unlock()
   }
 
@@ -1283,10 +1883,23 @@ final class SessionGuard {
     state.lock.lock()
     state.activePid = nil
     state.activeForeground = false
+    state.heldPids.removeAll()
     state.aborted = false
-    state.intervenedPids.removeAll()
+    state.intervenedDeadlines.removeAll()
     state.lock.unlock()
     stopTap()
+  }
+
+  private func reconcileTap() {
+    state.lock.lock()
+    let needForAction = state.activePid != nil && (state.escEnabled || state.interventionEnabled)
+    let needForHeld = !state.heldPids.isEmpty && state.interventionEnabled
+    state.lock.unlock()
+    if needForAction || needForHeld {
+      startTapIfNeeded()
+    } else {
+      stopTap()
+    }
   }
 
   private func startTapIfNeeded() {
@@ -1342,7 +1955,7 @@ final class SessionGuard {
 
   /// Fast WindowServer hit-test for mouse clicks when `field(40)` is unset, skipping FreeSky's own
   /// overlay windows and avoiding slow AX IPC inside the event tap callback.
-  nonisolated private static func windowOwner(at point: CGPoint) -> pid_t? {
+  nonisolated static func windowOwner(at point: CGPoint) -> pid_t? {
     let selfPid = getpid()
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
       return nil
@@ -1370,21 +1983,19 @@ final class SessionGuard {
       if let port { CGEvent.tapEnable(tap: port, enable: true) }
       return Unmanaged.passUnretained(event)
     }
-    // Ignore FreeSky's own synthesized events.
-    let sourcePid = event.getIntegerValueField(SynthesizedEvent.field(41))
-    guard sourcePid != Int64(getpid()) else { return Unmanaged.passUnretained(event) }
+    // Ignore synthesized events from this or any other FreeSky process.
+    guard !SynthesizedEvent.isOwnEvent(event) else { return Unmanaged.passUnretained(event) }
 
     state.lock.lock()
     let activePid = state.activePid
     let activeForeground = state.activeForeground
+    let heldPids = state.heldPids
     let escEnabled = state.escEnabled
     let interventionEnabled = state.interventionEnabled
     state.lock.unlock()
 
-    guard let pid = activePid else { return Unmanaged.passUnretained(event) }
-
-    // Global Escape emergency abort (keycode 53 without Cmd/Ctrl/Opt).
-    if escEnabled && type == .keyDown {
+    // Global Escape emergency abort (keycode 53 without Cmd/Ctrl/Opt), only while an action is active.
+    if activePid != nil && escEnabled && type == .keyDown {
       let keycode = event.getIntegerValueField(.keyboardEventKeycode)
       let disallowed: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate]
       if keycode == 53 && event.flags.intersection(disallowed).isEmpty {
@@ -1396,33 +2007,47 @@ final class SessionGuard {
       }
     }
 
-    // User intervention detection while controlling an app in the background.
-    if interventionEnabled && !activeForeground {
-      let targetPid = event.getIntegerValueField(SynthesizedEvent.field(40))
-      let intervened: Bool
+    // Continuous user intervention detection on background-controlled / background-held apps.
+    if interventionEnabled {
+      var monitored = heldPids
+      if let activePid, !activeForeground {
+        monitored.insert(activePid)
+      }
+      guard !monitored.isEmpty else { return Unmanaged.passUnretained(event) }
+
+      let targetPid = Int32(truncatingIfNeeded: event.getIntegerValueField(SynthesizedEvent.field(40)))
+      let hitPid: pid_t?
       switch type {
       case .keyDown:
-        if FocusStealPreventer.shared.isRedirecting(target: pid) {
-          intervened = false
-        } else if targetPid > 0 {
-          intervened = targetPid == Int64(pid)
+        if targetPid > 0 {
+          hitPid = targetPid
         } else {
-          intervened = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+          hitPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         }
       case .leftMouseDown, .rightMouseDown, .otherMouseDown:
         if targetPid > 0 {
-          intervened = targetPid == Int64(pid)
+          hitPid = targetPid
         } else {
-          intervened = SessionGuard.windowOwner(at: event.location) == pid
+          hitPid = SessionGuard.windowOwner(at: event.location)
         }
       default:
-        intervened = false
+        hitPid = nil
       }
-      if intervened {
+
+      if let pid = hitPid, monitored.contains(pid) {
+        if type == .keyDown && FocusStealPreventer.shared.isRedirecting(target: pid) {
+          return Unmanaged.passUnretained(event)
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let newDeadline = now + SessionGuard.interventionDebounce
         state.lock.lock()
-        state.intervenedPids.insert(pid)
+        let priorDeadline = state.intervenedDeadlines[pid]
+        let alreadyDebouncing = priorDeadline.map { now < $0 } ?? false
+        state.intervenedDeadlines[pid] = newDeadline
         state.lock.unlock()
-        Task { @MainActor in try? AppFocuses.existing(pid)?.deactivate(force: true) }
+        if !alreadyDebouncing {
+          Task { @MainActor in try? AppFocuses.existing(pid)?.deactivate(force: true) }
+        }
       }
     }
 

@@ -122,8 +122,76 @@ enum Apps {
   nonisolated static let busyPatience: TimeInterval = 2
 
   /// Apps that build their accessibility tree only when an assistive technology asks for it are
-  /// asked, once each way: Chromium and Electron apps answer the first, others the way VoiceOver asks.
+  /// asked with both attributes: Chromium and Electron apps answer `AXManualAccessibility`,
+  /// while native / Office / Spotify / VoiceOver-gated apps answer `AXEnhancedUserInterface`.
   private static let wakeUps = ["AXManualAccessibility", "AXEnhancedUserInterface"]
+
+  /// Bundle IDs (exact or prefix) known to expose empty or incomplete AX trees until
+  /// `AXManualAccessibility` and `AXEnhancedUserInterface` are explicitly enabled.
+  private static let proactiveAxEnableBundleIDs: Set<String> = [
+    "com.spotify.client",
+    "com.microsoft.excel",
+    "com.microsoft.word",
+    "com.microsoft.powerpoint",
+    "company.thebrowser.browser",
+    "company.thebrowser.dia",
+    "com.openai.atlas",
+    "com.openai.atlas.beta",
+    "com.google.chrome",
+    "com.google.chrome.canary",
+    "com.google.chrome.beta",
+    "com.brave.browser",
+    "com.microsoft.edgemac",
+    "org.chromium.chromium",
+    "com.vivaldi.vivaldi",
+    "com.operasoftware.opera",
+    "com.microsoft.vscode",
+    "com.microsoft.vscodeinsiders",
+    "com.tinyspeck.slackmacgap",
+    "notion.id",
+    "com.hnc.discord",
+    "com.figma.desktop",
+    "md.obsidian",
+    "com.linear",
+  ]
+
+  private static let proactiveAxEnablePrefixes = [
+    "com.electron.",
+    "com.google.chrome.",
+    "com.openai.atlas.",
+    "com.todesktop.",
+  ]
+
+  /// PIDs for which proactive AX enablement has already been applied in this process.
+  private static var proactivelyEnabledPids: Set<pid_t> = []
+
+  private static func needsProactiveAxEnablement(_ pid: pid_t) -> Bool {
+    guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+    let bundleId = (app.bundleIdentifier ?? "").lowercased()
+    if proactiveAxEnableBundleIDs.contains(bundleId) { return true }
+    if proactiveAxEnablePrefixes.contains(where: { bundleId.hasPrefix($0) }) { return true }
+    if let bundleURL = app.bundleURL {
+      let electronFramework = bundleURL
+        .appendingPathComponent("Contents/Frameworks/Electron Framework.framework", isDirectory: true)
+      if FileManager.default.fileExists(atPath: electronFramework.path) { return true }
+    }
+    return false
+  }
+
+  /// Sets both `AXManualAccessibility` and `AXEnhancedUserInterface` on `appElement`, returning
+  /// the attributes that succeeded.
+  @discardableResult
+  private static func enableAccessibilityAttributes(for pid: pid_t, tried: inout Set<String>) -> [String] {
+    let appElement = Ax.application(pid)
+    var succeeded: [String] = []
+    for attribute in wakeUps where !tried.contains(attribute) {
+      tried.insert(attribute)
+      if AXUIElementSetAttributeValue(appElement, attribute as CFString, kCFBooleanTrue) == .success {
+        succeeded.append(attribute)
+      }
+    }
+    return succeeded
+  }
 
   /// What was found when an app's windows were read, for when none of them could be used.
   struct Reading {
@@ -193,6 +261,18 @@ enum Apps {
     let deadline = started.addingTimeInterval(launched ? launchPatience : busyPatience)
     var tried = Set<String>()
     var asked: [String] = []
+
+    // Proactively enable AX trees for Electron, Chromium, Spotify, Excel, Arc, Dia, etc.
+    proactivelyEnabledPids = proactivelyEnabledPids.filter { alive($0) }
+    if !proactivelyEnabledPids.contains(pid), needsProactiveAxEnablement(pid) {
+      proactivelyEnabledPids.insert(pid)
+      let enabled = enableAccessibilityAttributes(for: pid, tried: &tried)
+      asked.append(contentsOf: enabled)
+      if !enabled.isEmpty {
+        try? await Task.sleep(nanoseconds: 50_000_000)
+      }
+    }
+
     while true {
       let read = targets(pid: pid)
       if let error = read.listError, error.timedOut, Date() < deadline {
@@ -212,13 +292,9 @@ enum Apps {
           onScreen: read.all.count, launched: launched
         ))
       }
-      // Nothing exposes a tree yet. Try each wake-up attribute at most once regardless of whether it succeeds.
-      if let attribute = wakeUps.first(where: { !tried.contains($0) }) {
-        tried.insert(attribute)
-        if AXUIElementSetAttributeValue(Ax.application(pid), attribute as CFString, kCFBooleanTrue) == .success {
-          asked.append(attribute)
-        }
-      }
+      // Nothing exposes a tree yet. Try both wake-up attributes cleanly once.
+      let newlyAsked = enableAccessibilityAttributes(for: pid, tried: &tried)
+      asked.append(contentsOf: newlyAsked)
       try? await Task.sleep(nanoseconds: 250_000_000)
     }
   }
@@ -482,25 +558,62 @@ enum Apps {
     }
   }
 
-  /// Additional on-screen windows owned by `pid` (popovers, sheets, attached menus) with `layer > 0`
-  /// that intersect or lie within 40pt of `primaryFrame`, returned in back-to-front z-order for
-  /// painter's-order compositing onto the primary window screenshot.
+  private static var rtldDefault: UnsafeMutableRawPointer? { UnsafeMutableRawPointer(bitPattern: -2) }
+
+  private typealias MainConnectionIDFn = @convention(c) () -> UInt32
+  private typealias CopyAssociatedWindowsFn = @convention(c) (UInt32, CGWindowID) -> Unmanaged<CFArray>?
+
+  private static let mainConnectionID: MainConnectionIDFn? = (
+    dlsym(rtldDefault, "SLSMainConnectionID") ?? dlsym(rtldDefault, "CGSMainConnectionID")
+  ).map { unsafeBitCast($0, to: MainConnectionIDFn.self) }
+
+  private static let copyAssociatedWindows: CopyAssociatedWindowsFn? = (
+    dlsym(rtldDefault, "SLSCopyAssociatedWindows") ?? dlsym(rtldDefault, "CGSCopyAssociatedWindows")
+  ).map { unsafeBitCast($0, to: CopyAssociatedWindowsFn.self) }
+
+  /// Queries SkyLight (`SLSCopyAssociatedWindows` / `CGSCopyAssociatedWindows`) for window IDs
+  /// associated with `primaryWindowId` (such as attached sheets, popovers, and cross-process
+  /// open/save panels). Returns an empty set safely if the private symbol is unavailable.
+  private static func associatedWindowIDs(for primaryWindowId: CGWindowID) -> Set<CGWindowID> {
+    guard let mainConnectionID, let copyAssociatedWindows else { return [] }
+    let cid = mainConnectionID()
+    guard cid != 0,
+          let array = copyAssociatedWindows(cid, primaryWindowId)?.takeRetainedValue() as? [NSNumber]
+    else { return [] }
+    return Set(array.map(\.uint32Value))
+  }
+
+  /// Additional on-screen windows associated with `primaryWindowId` (including cross-process
+  /// sheets/popovers/menus via SkyLight) or owned by `pid` with `layer > 0` that intersect or lie
+  /// within 40pt of `primaryFrame`, returned in back-to-front z-order for painter's-order
+  /// compositing onto the primary window screenshot.
   static func additionalWindowIDs(for pid: pid_t, primaryWindowId: Int, primaryFrame: Rect) -> [(id: Int, frame: Rect)] {
-    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-      return []
-    }
+    let list = onScreenList()
+    guard !list.isEmpty else { return [] }
+    let selfPid = getpid()
     let expanded = primaryFrame.cgRect.insetBy(dx: -40, dy: -40)
+    let associated: Set<CGWindowID> = UInt32(exactly: primaryWindowId).map { associatedWindowIDs(for: $0) } ?? []
+    let primaryIndex = list.firstIndex { ($0[kCGWindowNumber as String] as? NSNumber)?.intValue == primaryWindowId } ?? list.count
+
     var frontToBack: [(id: Int, frame: Rect)] = []
-    for info in list {
-      guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
-            let id = (info[kCGWindowNumber as String] as? NSNumber)?.intValue,
+    var seen = Set<Int>()
+    for (idx, info) in list.enumerated() {
+      guard let id = (info[kCGWindowNumber as String] as? NSNumber)?.intValue,
             id != primaryWindowId,
-            (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0 > 0,
+            !seen.contains(id),
+            let ownerPid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+            ownerPid != selfPid,
             (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0.01,
             let bounds = (info[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }),
             bounds.width >= 10, bounds.height >= 10,
             bounds.intersects(expanded)
       else { continue }
+      let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+      let isSamePidOverlay = (ownerPid == pid && layer > 0)
+      let isAssociated = UInt32(exactly: id).map { associated.contains($0) } == true
+        && (layer > 0 || ownerPid != pid || idx < primaryIndex)
+      guard isSamePidOverlay || isAssociated else { continue }
+      seen.insert(id)
       frontToBack.append((id: id, frame: Rect(bounds)))
     }
     return frontToBack.reversed()
@@ -579,6 +692,27 @@ enum Apps {
 
   private static func onScreenList() -> [[String: Any]] {
     (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+  }
+
+  /// WindowServer layer (`kCGWindowLayer`) of `windowId` from the on-screen window list,
+  /// falling back to a direct window lookup and defaulting to `0` (normal window level).
+  static func windowLayer(of windowId: UInt32) -> Int {
+    for info in onScreenList() where (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowId {
+      return (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+    }
+    if let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowId) as? [[String: Any]],
+       let info = list.first
+    {
+      return (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+    }
+    return 0
+  }
+
+  /// Whether `windowId` is currently present on the active Space (on-screen window list).
+  static func isWindowOnActiveSpace(_ windowId: UInt32) -> Bool {
+    onScreenList().contains { info in
+      (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowId
+    }
   }
 
   private static func ownerPid(of windowId: CGWindowID) -> pid_t? {

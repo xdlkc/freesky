@@ -381,7 +381,7 @@ enum FreeSky {
         disableDiff: disableDiff,
         waitForSettle: options.bool("settle")
       )
-      return options.bool("text") ? .text(result["text"] as? String ?? "") : .json(result)
+      return options.bool("text") ? .text(formatStateText(result)) : .json(result)
     default: break
     }
 
@@ -446,6 +446,30 @@ enum FreeSky {
     default:
       throw FreeSkyError("unknownCommand", "Unknown command '\(command)'. Run `freesky help` for the list.", details: ["command": command])
     }
+  }
+
+  private static func formatStateText(_ result: [String: Any]) -> String {
+    var parts: [String] = []
+    if let windows = result["windows"] as? [[String: Any]], windows.count > 1 {
+      let activeId = (result["window"] as? [String: Any])?["id"] as? Int
+      let summary = windows.compactMap { win -> String? in
+        guard let id = win["id"] as? Int else { return nil }
+        let title = (win["title"] as? String ?? "").replacingOccurrences(of: "\"", with: "\\\"")
+        let suffix = (id == activeId) ? " (active)" : ""
+        return "[\(id)] \"\(title)\"\(suffix)"
+      }.joined(separator: ", ")
+      if !summary.isEmpty {
+        parts.append("# windows: \(summary)")
+      }
+    }
+    if let instructions = result["app_instructions"] as? String, !instructions.isEmpty {
+      parts.append("<app_specific_instructions>\n\(instructions)\n</app_specific_instructions>")
+    }
+    let text = result["text"] as? String ?? ""
+    if !text.isEmpty {
+      parts.append(text)
+    }
+    return parts.joined(separator: "\n")
   }
 
   nonisolated private static let actionCommands: Set<String> = [

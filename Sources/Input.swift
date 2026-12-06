@@ -258,6 +258,35 @@ enum Input {
   private enum MouseKind { case move, down, up, drag }
   enum Step { case event(CGEvent), pause(TimeInterval) }
 
+  /// FIFO `@MainActor` async mutex used to serialize `paste` calls so concurrent pastes never
+  /// clobber each other's system clipboard save/restore window.
+  @MainActor
+  private final class AsyncSerialMutex {
+    private var locked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func withLock<T>(_ body: () async throws -> T) async throws -> T {
+      if locked {
+        await withCheckedContinuation { continuation in
+          waiters.append(continuation)
+        }
+      } else {
+        locked = true
+      }
+      defer {
+        if !waiters.isEmpty {
+          waiters.removeFirst().resume()
+        } else {
+          locked = false
+        }
+      }
+      try Task.checkCancellation()
+      return try await body()
+    }
+  }
+
+  private static let pasteMutex = AsyncSerialMutex()
+
   /// Where events for the app in front come from: their own state, so that posting them leaves
   /// the state of the real keyboard and pointer as it was.
   private static let source: CGEventSource? = CGEventSource(stateID: .privateState)
@@ -278,8 +307,9 @@ enum Input {
   }
 
   private static func mouse(_ kind: MouseKind, _ button: CGMouseButton, _ point: CGPoint, flags: CGEventFlags) -> CGEvent? {
-    let event = CGEvent(mouseEventSource: source, mouseType: mouseType(kind, button), mouseCursorPosition: point, mouseButton: button)
-    event?.flags = flags
+    guard let event = CGEvent(mouseEventSource: source, mouseType: mouseType(kind, button), mouseCursorPosition: point, mouseButton: button) else { return nil }
+    SynthesizedEvent.tag(event)
+    event.flags = flags
     return event
   }
 
@@ -301,8 +331,9 @@ enum Input {
 
   /// A key going down or up with `flags`.
   private static func keyChange(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) -> CGEvent? {
-    let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
-    event?.flags = flags
+    guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return nil }
+    SynthesizedEvent.tag(event)
+    event.flags = flags
     return event
   }
 
@@ -461,31 +492,56 @@ enum Input {
       let settleNs: UInt64 = (alreadyActive && restoreKeyboard == nil) ? 20_000_000 : 150_000_000
       try? await Task.sleep(nanoseconds: settleNs)
     }
-    // Codex's order: the notice, a click where the window says a click activates it, then the action;
-    // both go to the app, whatever process the keys are for. An app that believes it is in front and
-    // has the keyboard already is told nothing more. A single `AppFocus` is reused per pid so
-    // `FocusStealPreventer` taps are never duplicated or torn down prematurely.
-    var shouldDeactivateAfter = false
-    var activatedFocus: AppFocus?
+    // Snapshot the user's pre-action frontmost app and focused window for background z-order protection.
+    let preActionFront = foreground ? nil : NSWorkspace.shared.frontmostApplication
+    let preActionFrontPid = preActionFront?.processIdentifier
+    let preActionFrontWindow = (preActionFrontPid != nil && preActionFrontPid != pid)
+      ? WindowServerSPI.frontmostWindowElement(of: preActionFrontPid!) : nil
+    let preActionFrontWindowId = preActionFrontWindow.flatMap(Ax.windowNumber(of:))
+
+    // Codex's order: start WindowOrderingObserver + freeze WindowServer compositing around
+    // synthetic activation + settle (for ALL actions including press/typeText/paste, never skipping
+    // settle when `keeps == false`), and keep `AppFocus` held across consecutive background actions
+    // until genuine user switch / intervention / shutdown so we never repeat titlebar clicks.
     if let activation, !foreground {
       let kept = AppFocuses.of(pid)
       let wasActive = kept.believesActive
-      shouldDeactivateAfter = !keeps && !wasActive
-      activatedFocus = kept
-      let sent = try kept.enforce(window: activation.window, point: activation.point)
-      report["focus"] = sent ? "active" : "held"
-      if keeps {
+      let needsFreeze = !kept.isActive && !kept.believesFocus
+      kept.startWindowOrderingObserverIfNeeded()
+      let (sent, putBack): (Bool, Bool)
+      if needsFreeze {
+        (sent, putBack) = try await WindowServerSPI.withFrozenUpdates {
+          let sent = try kept.enforce(window: activation.window, point: activation.point)
+          do {
+            let putBack = try await settled(kept, app: app)
+            return (sent, putBack)
+          } catch {
+            if !wasActive { try? kept.deactivate() }
+            throw error
+          }
+        }
+      } else {
+        sent = try kept.enforce(window: activation.window, point: activation.point)
         do {
-          if try await settled(kept, app: app) { report["user_window_put_back"] = true }
+          putBack = try await settled(kept, app: app)
         } catch {
           if !wasActive { try? kept.deactivate() }
           throw error
         }
       }
+      report["focus"] = sent ? "active" : "held"
+      if putBack { report["user_window_put_back"] = true }
     }
-    defer {
-      if shouldDeactivateAfter { try? activatedFocus?.deactivate() }
+
+    // Even when `activation == nil` (e.g. scroll or plain background click), guard z-order during
+    // the action if `AppFocus` does not already have a continuous `WindowOrderingObserver` running.
+    var scopedObserver: WindowOrderingObserver?
+    if !foreground, let preActionFrontPid, preActionFrontPid != pid, AppFocuses.existing(pid)?.isObservingWindowOrder != true {
+      let observer = WindowOrderingObserver(pid: pid)
+      observer.start()
+      scopedObserver = observer
     }
+    defer { scopedObserver?.stop() }
     // The keys go to the process that serves the control with keyboard focus, which for an open or save
     // panel is another one.
     if let keyProcess, keyProcess != pid { report["keys_sent_to_other_process"] = Int(keyProcess) }
@@ -629,12 +685,6 @@ enum Input {
         }
       }
     }
-    // Only an app that stayed in the background is told that it stopped being active. One that the
-    // user brought to the front meanwhile is active for real, and its own activation is the last word.
-    if shouldDeactivateAfter {
-      try? activatedFocus?.deactivate()
-      shouldDeactivateAfter = false
-    }
     // Posted events reach the app shortly after; leaving at once could outpace them, and an input
     // method put back too early would still take the keys it was switched away from.
     try? await Task.sleep(nanoseconds: restoreKeyboard == nil ? 50_000_000 : 200_000_000)
@@ -652,6 +702,36 @@ enum Input {
         if app.isActive && !front.isActive {
           let putBack = await AppFocuses.activateAsync(front)
           if putBack { report["front_put_back"] = true }
+        }
+      }
+    }
+    // Post-action z-order guard for ALL background actions (press, typeText, paste, click, drag, scroll):
+    // if the user's pre-action frontmost app was NOT `pid` and the user did not intervene, verify the
+    // user's focused window is still above `pid`'s windows (raising it back if `pid` popped above it).
+    if !foreground, let frontApp = preActionFront, let frontPid = preActionFrontPid, frontPid != pid, !SessionGuard.shared.isIntervened(pid: pid) {
+      WindowServerSPI.suppressAttention(for: pid)
+      let nowFrontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+      if nowFrontPid == pid, untouched(idleBefore: idle, idleAfter: idleSeconds(), elapsed: ProcessInfo.processInfo.systemUptime - started) {
+        if !frontApp.activate(options: []) {
+          _ = await AppFocuses.activateAsync(frontApp)
+        }
+        if let frontEl = WindowServerSPI.frontmostWindowElement(of: frontPid) ?? preActionFrontWindow {
+          _ = AXUIElementPerformAction(frontEl, "AXRaise" as CFString)
+        }
+        report["front_put_back"] = true
+      } else if nowFrontPid == frontPid {
+        let frontEl = WindowServerSPI.frontmostWindowElement(of: frontPid) ?? preActionFrontWindow
+        let frontWid = frontEl.flatMap(Ax.windowNumber(of:)) ?? preActionFrontWindowId
+        if let frontEl, let frontWid {
+          let onScreen = Settle.onScreen()
+          var checkPids: [pid_t] = [pid]
+          if let pointerProcess, pointerProcess != pid { checkPids.append(pointerProcess) }
+          if let keyProcess, keyProcess != pid, !checkPids.contains(keyProcess) { checkPids.append(keyProcess) }
+          if checkPids.contains(where: { Settle.covered(onScreen, user: frontWid, by: $0) }) {
+            if AXUIElementPerformAction(frontEl, "AXRaise" as CFString) == .success {
+              report["user_window_put_back"] = true
+            }
+          }
         }
       }
     }
@@ -881,6 +961,20 @@ enum Input {
   static func believe(pid: pid_t, window: SynthesizedEvent.Window?, point: CGPoint?) async throws -> Bool {
     let focus = AppFocuses.of(pid)
     let wasActive = focus.believesActive
+    let needsFreeze = !focus.isActive && !focus.believesFocus
+    focus.startWindowOrderingObserverIfNeeded()
+    if needsFreeze {
+      return try await WindowServerSPI.withFrozenUpdates {
+        let sent = try focus.enforce(window: window, point: point)
+        do {
+          _ = try await settled(focus, app: nil)
+        } catch {
+          if !wasActive { try? focus.deactivate() }
+          throw error
+        }
+        return sent
+      }
+    }
     let sent = try focus.enforce(window: window, point: point)
     do {
       _ = try await settled(focus, app: nil)
@@ -915,6 +1009,7 @@ enum Input {
       remaining -= Int(chunk)
       if foreground {
         if let event = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: Int32(vertical) * chunk, wheel2: Int32(horizontal) * chunk, wheel3: 0) {
+          SynthesizedEvent.tag(event)
           event.location = point
           steps += [.event(event)]
         }
@@ -950,6 +1045,7 @@ enum Input {
         let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
       else { break }
       for event in [down, up] {
+        SynthesizedEvent.tag(event)
         // The flags of the event source are whoever holds a modifier key now; this types text, not a shortcut.
         event.flags = []
         chunk.withUnsafeBufferPointer { buffer in
@@ -1049,6 +1145,7 @@ enum Input {
   }
 
   /// Puts `text` on the system pasteboard, presses Cmd+V and puts the user's previous clipboard back.
+  /// Serialized via `pasteMutex` so concurrent paste requests never clobber each other's clipboard state.
   static func paste(
     pid: pid_t, _ text: String, format: String, foreground: Bool, app: NSRunningApplication?, activation: Activation? = Activation(), keyProcess: pid_t? = nil
   ) async throws -> [String: Any] {
@@ -1060,55 +1157,57 @@ enum Input {
     case "md", "markdown": kind = .markdown
     default: throw FreeSkyError("invalidArgument", "format must be \"text\", \"md\", or \"html\".")
     }
-    let pasteboard = NSPasteboard.general
-    let savedItems: [[NSPasteboard.PasteboardType: Data]] = (pasteboard.pasteboardItems ?? []).compactMap { item in
-      var dataByType: [NSPasteboard.PasteboardType: Data] = [:]
-      for kind in item.types {
-        if let data = item.data(forType: kind) { dataByType[kind] = data }
-      }
-      return dataByType.isEmpty ? nil : dataByType
-    }
-    pasteboard.clearContents()
-    switch kind {
-    case .text:
-      pasteboard.setString(text, forType: .string)
-    case .html:
-      pasteboard.setString(text, forType: .html)
-    case .markdown:
-      let rendered = renderMarkdownForPaste(text)
-      let item = NSPasteboardItem()
-      if let rtf = rendered.rtf { item.setData(rtf, forType: .rtf) }
-      if let html = rendered.html { item.setData(html, forType: .html) }
-      item.setString(text, forType: .string)
-      _ = pasteboard.writeObjects([item])
-    }
-    let written = pasteboard.changeCount
-    func restorePasteboard() {
-      guard pasteboard.changeCount == written else { return }
-      pasteboard.clearContents()
-      if !savedItems.isEmpty {
-        let restored: [NSPasteboardItem] = savedItems.map { dataByType in
-          let item = NSPasteboardItem()
-          for (kind, data) in dataByType { item.setData(data, forType: kind) }
-          return item
+    return try await pasteMutex.withLock {
+      let pasteboard = NSPasteboard.general
+      let savedItems: [[NSPasteboard.PasteboardType: Data]] = (pasteboard.pasteboardItems ?? []).compactMap { item in
+        var dataByType: [NSPasteboard.PasteboardType: Data] = [:]
+        for kind in item.types {
+          if let data = item.data(forType: kind) { dataByType[kind] = data }
         }
-        _ = pasteboard.writeObjects(restored)
+        return dataByType.isEmpty ? nil : dataByType
       }
+      pasteboard.clearContents()
+      switch kind {
+      case .text:
+        pasteboard.setString(text, forType: .string)
+      case .html:
+        pasteboard.setString(text, forType: .html)
+      case .markdown:
+        let rendered = renderMarkdownForPaste(text)
+        let item = NSPasteboardItem()
+        if let rtf = rendered.rtf { item.setData(rtf, forType: .rtf) }
+        if let html = rendered.html { item.setData(html, forType: .html) }
+        item.setString(text, forType: .string)
+        _ = pasteboard.writeObjects([item])
+      }
+      let written = pasteboard.changeCount
+      func restorePasteboard() {
+        guard pasteboard.changeCount == written else { return }
+        pasteboard.clearContents()
+        if !savedItems.isEmpty {
+          let restored: [NSPasteboardItem] = savedItems.map { dataByType in
+            let item = NSPasteboardItem()
+            for (kind, data) in dataByType { item.setData(data, forType: kind) }
+            return item
+          }
+          _ = pasteboard.writeObjects(restored)
+        }
+      }
+      var restored = false
+      defer { if !restored { restorePasteboard() } }
+      // Look up the key that types 'v' on the active layout so Cmd+V works on non-QWERTY layouts too.
+      let pasteSpec: KeySpec
+      if case .keys(let presses)? = KeyTranslation.parts(for: "v").first, let vKey = presses.first {
+        pasteSpec = KeySpec(code: vKey.keyCode, flags: .maskCommand, unicode: nil)
+      } else {
+        pasteSpec = try Keys.spec("super+v")
+      }
+      let report = try await deliver(pressSteps(pasteSpec, foreground: foreground), pid: pid, foreground: foreground, keys: true, app: app, activation: activation, keyProcess: keyProcess)
+      // The app reads the pasteboard shortly after the keystroke; wait before restoring it.
+      try? await Task.sleep(nanoseconds: 600_000_000)
+      restorePasteboard()
+      restored = true
+      return report
     }
-    var restored = false
-    defer { if !restored { restorePasteboard() } }
-    // Look up the key that types 'v' on the active layout so Cmd+V works on non-QWERTY layouts too.
-    let pasteSpec: KeySpec
-    if case .keys(let presses)? = KeyTranslation.parts(for: "v").first, let vKey = presses.first {
-      pasteSpec = KeySpec(code: vKey.keyCode, flags: .maskCommand, unicode: nil)
-    } else {
-      pasteSpec = try Keys.spec("super+v")
-    }
-    let report = try await deliver(pressSteps(pasteSpec, foreground: foreground), pid: pid, foreground: foreground, keys: true, app: app, activation: activation, keyProcess: keyProcess)
-    // The app reads the pasteboard shortly after the keystroke; wait before restoring it.
-    try? await Task.sleep(nanoseconds: 600_000_000)
-    restorePasteboard()
-    restored = true
-    return report
   }
 }

@@ -18,24 +18,25 @@ macOS 判定隐私权限时，看的是**启动这个程序的宿主 App**（终
 独立实例按需启动，闲置 5 分钟自动退出（内嵌在菜单栏 App 时随菜单栏常驻），不安装常驻系统服务；需要立刻结束时运行 `freesky stop`（或在菜单栏点击停止）。它仅通过本人专用的本地 Unix 套接字（`0700` 目录 + `getpeereid` 同用户校验）接收请求，并在每次请求时热加载 `config.json`。更新并重装 FreeSky 之后，正在运行的 MCP 会话会自动检测新构建并切换到新版独立实例，无需重启会话。
 
 - **观察（`get_app_state`）**：
-  - 返回带编号的辅助功能文本、去除了窗口阴影的**多窗合成截图**（自动叠加附着在主窗上的 popover / sheet / 弹出菜单）和窗口列表。
-  - **AX 树增量 Diff**：MCP 模式下对同一窗口的连续观察默认返回相对上次快照的紧凑差异（`~` 修改、`+` 新增、`- [N..M]` 移除区间，结果含 `diff: true`），传 `disable_diff: true`（或 CLI 默认 / `--no-diff`）可获取完整树。
-  - **动作后自动 UI 稳定等待**：`return_state: true` 或传 `wait_for_settle: true`（CLI `--settle`）时自动轮询界面指纹与进度/忙碌指示器，等 UI 收敛后再采样。
+  - 返回带编号的辅助功能文本（自动合并当前打开的弹出菜单 `AXMenu`、Sheet 与 Popover，可直接按 `element_index` 点击）、去除了窗口阴影的**多窗合成截图**（自动叠加附着在主窗上的 popover / sheet / 弹出菜单）和窗口列表；CLI 使用 `state --text` 时若应用有多个窗口，会自动在首行附带紧凑的 `# windows: [id] "标题" (active), …` 摘要。
+  - **结构化 AX 树增量 Diff 与 URL 压缩**：MCP 模式下对同一窗口的连续观察默认按结构身份计算紧凑差异（`~` 修改、`+` 新增、`- [N..M]` 移除区间，结果含 `diff: true`），插入行不会导致整树失配；超长 URL 会自动渐进压缩以节省上下文 Token；传 `disable_diff: true`（或 CLI 默认 / `--no-diff`）可获取完整树。
+  - **事件驱动 UI 稳定等待**：`return_state: true` 或传 `wait_for_settle: true`（CLI `--settle`）时通过 `AXObserver` 监听界面变更通知并去抖等待收敛（不可用时平滑回退到指纹/忙碌检测）。
+  - **应用专属提示（`<app_specific_instructions>`）**：在会话中首次观察常见应用（如 iTerm2、Safari、Chrome、Arc、Slack、Notion、Apple Music、Numbers、Clock、Spotify）时自动附带精炼操作提示。
   - 编号来自当次观察，按下标操作时会核对元素签名（含 `AXDescription`），界面变化时返回 `staleElementIndex` 提示重新观察。
 - **动作**：
-  - 按下标或截图坐标点击（支持 `--key`/`key` 按住修饰键或任意键、`--duration`/`duration` 长按、`l`/`r`/`m` 简写）、拖拽、滚动（支持浮点页数如 `0.5` 及 `u`/`d`/`l`/`r` 简写）、输入文字、按键（完整支持 xdotool 与 Codex/X11 键名如 `Control_L+a`、`Super_L+d` 及 `duration` 长按）、粘贴（支持 `text` / `md` Markdown 富文本 / `html` 并完整恢复剪贴板）、直接设值（搜索框默认自动提交，可用 `submit: false` / `--no-submit` 关闭）、按前缀/后缀精确选中文本、调用次级辅助功能动作（含 `AXShowMenu`）。
-  - **视口外元素自动滚入可见**：按下标操作位于滚动区视口外的元素时，自动调用 `AXScrollToVisible` / `AXScrollToShowDescendant` 滚入后再定位（可由 `input.autoScrollToVisible` 控制）。
-- **读不到树时**：对 Electron/Chromium 等延迟建树的应用，FreeSky 会自动触发 `AXManualAccessibility` 与 `AXEnhancedUserInterface`；仍读不到时返回窗口列表、AX 错误详情并建议传 `foreground: true`。
-- **后台投递不抢焦点**：
+  - 按下标或截图坐标点击（支持 `--key`/`key` 按住修饰键或任意键、`--duration`/`duration` 长按、`l`/`r`/`m` 简写；按下标点击时自动通过点击点命中校验选出可点击坐标；显式传 `--foreground` 即使走 `AXPress` 也会先切前台）、拖拽、滚动（支持浮点页数如 `0.5` 及 `u`/`d`/`l`/`r` 简写）、输入文字、按键（完整支持 xdotool 与 Codex/X11 键名如 `Control_L+a`、`Super_L+d` 及 `duration` 长按）、粘贴（串行防并发冲突，支持 `text` / `md` Markdown 富文本 / `html` 并完整恢复剪贴板）、直接设值（写入前自动聚焦，搜索框与浏览器地址栏默认自动提交并等待界面稳定，可用 `submit: false` / `--no-submit` 关闭）、按前缀/后缀精确选中文本（必要时先滚入可见）、调用次级辅助功能动作（含 `AXShowMenu`）。
+  - **视口外元素自动滚入可见**：按下标操作位于滚动区视口外的元素时，自动调用 `AXScrollToVisible` / `AXScrollToShowDescendant` 并按容器区域轮询确认滚入可见后再定位（可由 `input.autoScrollToVisible` 控制）。
+- **读不到树时**：对 Electron/Chromium/Spotify/Excel/Arc/Dia 等延迟建树的应用，FreeSky 会自动触发 `AXManualAccessibility` 与 `AXEnhancedUserInterface`；仍读不到时返回窗口列表、AX 错误详情并建议传 `foreground: true`。
+- **后台投递不抢焦点、不弹窗**：
   - 能用辅助功能动作（`AXPress`、直接设值、设焦点）的直接执行，App 在后台即生效。
-  - 坐标点击、拖拽、滚动、按键和输入通过合成事件直接投递给目标进程与窗口，**前台不动**——鼠标留在原地，不打断当前正在使用的 App。
-  - **后台弹出菜单防关闭抑制**：后台点击弹出菜单按钮或调用 `AXShowMenu` 后自动抑制短暂的失活/标题栏点击，避免已打开的菜单被意外关闭。
+  - **支持被遮挡后台窗口投递**：后台点击/拖拽/滚动通过 `AXApplication` 命中目标进程内元素时，即使目标窗口位于用户当前窗口之后，也会直接向目标进程与窗口投递事件，不再误报 `pointCovered`；仅当坐标无对应进程内 AX 元素且窗口被其他应用遮挡（或最小化/在另一空间）时才拒绝并返回 `pointCovered`（注明 `covering_app`）。
+  - **持续 Z-Order 守护与无闪烁合成激活**：在后台保持激活期间，通过 `CGSDisableUpdate` / `CGSReenableUpdate` 瞬时冻结窗口合成并配合持续运行的 `WindowOrderingObserver`（监听窗口层级变动与新弹窗/菜单创建），立即用 `AXRaise` 将用户前台窗口保持在最前，防止后台目标窗口在键盘或点击操作期间弹到前台。
+  - **后台弹出菜单防关闭抑制**：后台点击弹出菜单按钮或调用 `AXShowMenu` 后自动安装按 PID 过滤的事件抑制，避免用户在其他 App 的鼠标操作意外关闭已打开的后台菜单。
   - **跨进程内容**（例如系统“打开/存储”面板）：按键与指针事件都会自动路由给实际绘制控件的宿主进程（结果含 `keys_sent_to_other_process` / `pointer_events_sent_to_other_process`）。
-  - **遮挡保护**：后台按坐标操作前会先查询窗口服务器该点是否真正落到目标 App 窗口（自动忽略 FreeSky 自身指示浮层）；被其他窗口遮挡、最小化或在另一空间时拒绝发送并返回 `pointCovered`（注明 `covering_app`）。
   - **焦点与防抢焦点**：按 Codex 规则在需要时向目标 App 发送合成激活状态并按会话保持（`focus: "active" | "held"`），同时通过 `FocusStealPreventer` 防止后台操作期间意外抢走用户的键盘焦点；点击前等待前台窗口与手势安定（超限报 `focusNotSettled`）。
-- **安全护栏与视觉控制反馈**：
-  - **视觉控制浮层**：在 `FreeSky.app` 执勤期间自动在被控窗口周围显示半透明青蓝色高亮边框 + `FreeSky · <App> · Esc 中断` 标签，并在点击/拖拽/滚动/输入位置展示穿透式动画光标波纹（`ignoresMouseEvents = true` 且 `sharingType = .none`，不拦截鼠标也不进入截图）。
-  - **全局 `Esc` 紧急中断与用户干预检测**：操作期间按 `Esc` 立即中止动作并释放焦点，返回 `userStoppedSession`；若用户在后台受控期间手动点击/键入目标 App，自动让出控制并返回 `userIntervened`（下次 `get_app_state` 恢复）。
+- **安全护栏与非侵入式光标反馈**：
+  - **对齐 Codex 的目标窗口级光标指示**：彻底取消会遮挡用户前台 App 的浮动蓝色边框；仅在操作预检通过且目标窗口位于当前空间时，在目标窗口自身层级（`order(.above, relativeTo: targetWindowId)`）展示点击穿透、不进入截图的柔和光标微光——当目标窗口被用户当前应用遮挡时完全不可见，绝不打扰用户工作。
+  - **全局 `Esc` 紧急中断与用户干预检测**：操作期间按 `Esc` 立即中止动作并释放焦点，返回 `userStoppedSession`；若用户在后台受控期间手动点击/键入目标 App，经防抖确认后自动让出控制并返回 `userIntervened`（下次 `get_app_state` 恢复）。
   - **逐 App 交互式审批**：通过 `freesky apps approval prompt` 或菜单栏开启后，首次控制任意 App 时弹出“允许本次会话 / 始终允许 / 拒绝”确认框（始终允许写入 `apps.approved`，不影响 `apps.allow`；拒绝返回 `appApprovalDenied`）。
 - **前台模式（`foreground: true`）**：对不响应后台事件的应用可显式传 `foreground: true`（或在配置中设 `input.foregroundFallback: true`）。切到前台并确认落点属于目标 App 后再发事件；被其他 App 抢走前台时立即停止并报 `foregroundUnavailable`。
 
@@ -301,18 +302,18 @@ scripts/verify-hold.sh [--no-build] [--check]         # 针对 WindowServer 的�
 
 - `main.swift`：进程入口、AX 超时初始化、无头/GUI 启动路由（不污染 LaunchServices）、后台队列 `SIGTERM`/`SIGINT` 优雅退出
 - `MenuBarApp.swift`：统一菜单栏 App（内嵌 Worker、实时被控状态、Esc 一键中断、权限/策略/审批/浮层开关、复制 MCP 配置）
-- `Overlay.swift`：点击穿透且不进截图的视觉控制浮层（被控窗口边框标签 + 光标操作波纹动画）
+- `Overlay.swift`：点击穿透且不进截图的目标窗口级光标微光指示（严格按目标窗口层级定位，无全局浮动边框）
 - `Approval.swift`：逐 App 交互式审批弹窗（`Allow This Session` / `Always Allow` / `Deny`）
-- `Cli.swift`、`Mcp.swift`：CLI 与 MCP（stdio JSON-RPC 2.0）两个入口，共用 `Commands.swift`
-- `Commands.swift`：所有观察与动作命令的编排、AX Diff / UI 稳定等待 / 自动滚入视口 / 策略与审批校验及 `doctor` 诊断
+- `Cli.swift`、`Mcp.swift`：CLI（含多窗 `--text` 摘要头）与 MCP（stdio JSON-RPC 2.0，含 `<app_specific_instructions>`）两个入口，共用 `Commands.swift`
+- `Commands.swift`：所有观察与动作命令的编排、开放菜单/Popover 合并、事件驱动 UI 稳定等待、自动滚入视口、应用专属提示、策略与审批校验及 `doctor` 诊断
 - `Worker.swift`：独立实例与内嵌 Worker IPC（`freesky serve` / `startEmbedded`）、Unix 套接字、`flock` 启动锁与自动热升级
 - `Callers.swift`：祖先进程链解析与调用方白名单匹配
-- `Input.swift`、`AppFocus.swift`、`SynthesizedEvent.swift`、`Pointer.swift`、`KeyTranslation.swift`：后台/前台事件合成、Codex/X11 键名与长按、Markdown 粘贴、键盘布局映射、跨进程路由、菜单防关闭抑制、防抢焦点（`FocusStealPreventer`）及全局 `Esc` 中断/用户干预守护（`SessionGuard`）
-- `Ax.swift`、`Apps.swift`、`TextRenderer.swift`、`Snapshot.swift`、`Capture.swift`：辅助功能树遍历、自动滚入视口、忙碌/指纹检测、窗口匹配、增量 Diff 渲染、元素签名解析与 ScreenCaptureKit 多窗合成截图
+- `Input.swift`、`AppFocus.swift`、`SynthesizedEvent.swift`、`Pointer.swift`、`KeyTranslation.swift`：后台/前台事件合成（含遮挡后台窗口的进程内 AX 投递）、`CGSDisableUpdate` 无闪烁合成激活、持续 `WindowOrderingObserver` 层级守护、Codex/X11 键名与长按、串行 Markdown 粘贴、键盘布局映射、跨进程路由、菜单防关闭事件抑制、防抢焦点（`FocusStealPreventer`）及全局 `Esc` 中断/用户干预守护（`SessionGuard`）
+- `Ax.swift`、`Apps.swift`、`TextRenderer.swift`、`Snapshot.swift`、`Capture.swift`：辅助功能树遍历（含开放菜单/Sheet/Popover）、点击点命中校验、自动滚入视口、`AXObserver` 事件驱动稳定等待、窗口层级与空间检查、结构化增量 Diff 与 URL 压缩渲染、元素签名解析与 ScreenCaptureKit 多窗合成截图
 - `Model.swift`：配置模型（含 `UiConfig`、`ActivityState`）、`ErrorCode`、私有目录权限与错误定义
 - `SelfTest.swift`、`SelfTestParts.swift`：免权限单元测试套件
 - `Packaging/`：`Info.plist` 与构建期图标生成器 `Icon.swift`
 
 ## 来源
 
-辅助功能读取、窗口匹配与 ScreenCaptureKit 截图的思路参考了 [REA](https://github.com/morluto/rea)（MIT）；后台事件投递、合成激活保持、跨进程路由（存储面板等）以及防抢焦点规则参考了对 Codex Computer Use 的公开行为分析并完全独立用 Swift 重新实现，不依赖或复制任何 OpenAI 二进制与代码。唯一未照搬的细节是 Codex 在发送焦点通知前后暂停自身窗口刷新——FreeSky 的后台工作进程无窗口，不需要此步骤。
+辅助功能读取、窗口匹配与 ScreenCaptureKit 截图的思路参考了 [REA](https://github.com/morluto/rea)（MIT）；后台事件投递、合成激活保持、`WindowOrderingObserver` / `CGSDisableUpdate` 防弹窗、跨进程路由（存储面板等）、目标窗口级光标指示以及防抢焦点规则参考了对 Codex Computer Use 的公开行为分析并完全独立用 Swift 重新实现，不依赖或复制任何 OpenAI 二进制与代码。

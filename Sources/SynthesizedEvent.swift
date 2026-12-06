@@ -8,13 +8,32 @@ import Carbon.HIToolbox
 struct SynthesizedEvent {
   var events: [CGEvent] = []
 
+  /// Magic value written into `.eventSourceUserData` on every CGEvent synthesized by FreeSky so
+  /// multi-process FreeSky instances (e.g. CLI + `FreeSky.app` worker) never mistake each other's
+  /// synthesized events for real user input in `clickWatch`, `SessionGuard`, or `FocusStealPreventer`.
+  static let magicUserData: Int64 = 0x4652_534B_4653_5901
+
+  /// Tags `event` with FreeSky's cross-process magic user-data marker.
+  @inline(__always)
+  static func tag(_ event: CGEvent) {
+    event.setIntegerValueField(.eventSourceUserData, value: magicUserData)
+  }
+
+  /// Whether `event` was synthesized by this or another FreeSky process.
+  @inline(__always)
+  static func isOwnEvent(_ event: CGEvent) -> Bool {
+    event.getIntegerValueField(.eventSourceUserData) == magicUserData
+      || event.getIntegerValueField(field(41)) == Int64(getpid())
+  }
+
   /// Where synthesized events come from: the state of the real keyboard and pointer. An event made
   /// from it looks to the app like one the user produced.
   static let source: CGEventSource? = CGEventSource(stateID: .hidSystemState)
 
-  /// Posts `event` to the app, stamped with the time of posting: an event that is not stamped is
-  /// older than anything the app has seen.
+  /// Posts `event` to the app, stamped with the time of posting and FreeSky's magic user-data tag:
+  /// an event that is not stamped is older than anything the app has seen.
   static func post(_ event: CGEvent, to pid: pid_t) {
+    tag(event)
     event.timestamp = mach_absolute_time()
     event.postToPid(pid)
   }
@@ -60,6 +79,7 @@ struct SynthesizedEvent {
   /// A single key event going down or up with `flags`, optionally carrying Unicode `text`.
   static func keyEvent(_ code: CGKeyCode, down: Bool, flags: CGEventFlags, text: String = "") -> CGEvent? {
     guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return nil }
+    tag(event)
     event.flags = flags
     let units = Array(text.utf16)
     units.withUnsafeBufferPointer { buffer in
@@ -94,6 +114,7 @@ struct SynthesizedEvent {
 
   private static func modifierChange(_ flags: CGEventFlags, keyCode: CGKeyCode = 0) -> CGEvent? {
     guard let event = CGEvent(source: source) else { return nil }
+    tag(event)
     event.type = .flagsChanged
     event.flags = flags
     if keyCode != 0 { event.setIntegerValueField(.keyboardEventKeycode, value: Int64(keyCode)) }
@@ -159,9 +180,11 @@ struct SynthesizedEvent {
   static func pointer(_ kind: Kind, button: CGMouseButton, at point: CGPoint, number: Int64, clicks: Int64, flags: CGEventFlags, window: Window?) -> CGEvent? {
     let at = window.map { inWindow(point, window: $0.frame) } ?? point
     guard let event = CGEvent(mouseEventSource: source, mouseType: pointerType(kind, button), mouseCursorPosition: at, mouseButton: button) else { return nil }
+    tag(event)
     event.flags = flags
     event.setIntegerValueField(.mouseEventNumber, value: number)
     event.setIntegerValueField(.mouseEventClickState, value: clicks)
+    event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.rawValue))
     event.setDoubleValueField(.mouseEventPressure, value: kind == .up ? 0 : 1)
     event.setIntegerValueField(field(7), value: 3)
     place(event, at: point, window: window)
@@ -180,6 +203,7 @@ struct SynthesizedEvent {
   /// from the user and to the right.
   static func scroll(at point: CGPoint, vertical: Int32, horizontal: Int32, window: Window?) -> CGEvent? {
     guard let event = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: vertical, wheel2: horizontal, wheel3: 0) else { return nil }
+    tag(event)
     event.location = point
     // The flags of the event source are whoever holds a modifier key now, and a modifier turns a scroll.
     event.flags = []
@@ -199,6 +223,7 @@ struct SynthesizedEvent {
     else {
       throw FreeSkyError("actionFailed", "macOS did not make the notification of subtype \(subtype).")
     }
+    tag(cgEvent)
     return cgEvent
   }
 
@@ -233,6 +258,7 @@ struct SynthesizedEvent {
     else {
       throw FreeSkyError("actionFailed", "macOS did not make the notice that the keyboard came back.")
     }
+    tag(cgEvent)
     return cgEvent
   }
 

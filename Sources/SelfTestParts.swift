@@ -141,6 +141,144 @@ extension SelfTest {
     let mostlyChanged = snap(windowId: 10, lines: ["0 window Demo", "\t1 text X", "\t2 text Y", "\t3 text Z", "\t4 text W"])
     let fullFallback = TextRenderer.diff(previous: base, current: mostlyChanged)
     report.check("diff falls back to full tree when >=75% of lines changed", !fullFallback.isDiff && fullFallback.text == mostlyChanged.renderedLines?.joined(separator: "\n"))
+
+    // Structural diff: top insertion shifts all subsequent element indices without invalidating unchanged rows.
+    let bigPrevLines = [
+      "0 window Demo",
+      "\t1 text RowA",
+      "\t2 text RowB",
+      "\t3 text RowC",
+      "\t4 text RowD",
+      "\t5 text RowE",
+      "\t6 button Save",
+    ]
+    let bigPrev = snap(windowId: 10, lines: bigPrevLines, paths: [[], [0], [1], [2], [3], [4], [5]])
+    let topInsertedLines = [
+      "0 window Demo",
+      "\t1 text Banner",
+      "\t2 text RowA",
+      "\t3 text RowB",
+      "\t4 text RowC",
+      "\t5 text RowD",
+      "\t6 text RowE",
+      "\t7 button Save",
+    ]
+    let topInserted = snap(windowId: 10, lines: topInsertedLines, paths: [[], [99], [0], [1], [2], [3], [4], [5]])
+    let topInsDiff = TextRenderer.diff(previous: bigPrev, current: topInserted)
+    report.check(
+      "structural diff handles top insertion with shifted indices",
+      topInsDiff.isDiff
+        && topInsDiff.text.contains("+ \t1 text Banner")
+        && !topInsDiff.text.contains("RowA")
+        && !topInsDiff.text.contains("Save")
+    )
+
+    // Structural diff: middle deletion emits only the deleted index and leaves shifted trailing lines unchanged.
+    let midDeletedLines = [
+      "0 window Demo",
+      "\t1 text RowA",
+      "\t2 text RowB",
+      "\t3 text RowD",
+      "\t4 text RowE",
+      "\t5 button Save",
+    ]
+    let midDeleted = snap(windowId: 10, lines: midDeletedLines, paths: [[], [0], [1], [3], [4], [5]])
+    let midDelDiff = TextRenderer.diff(previous: bigPrev, current: midDeleted)
+    report.check(
+      "structural diff handles middle deletion with shifted indices",
+      midDelDiff.isDiff
+        && midDelDiff.text.contains("- [3]")
+        && !midDelDiff.text.contains("RowD")
+        && !midDelDiff.text.contains("Save")
+    )
+
+    // Structural diff: top insertion combined with modifying a shifted element matches by path/identity (`~`).
+    var shiftedModPrev = snap(windowId: 10, lines: bigPrevLines, paths: [[], [0], [1], [2], [3], [4], [5]])
+    shiftedModPrev.elements[6] = SnapshotElement(index: 6, path: [5], role: "button", identifier: "save_btn", title: "Save", help: nil, frame: nil, actions: ["AXPress"])
+    let shiftedModLines = [
+      "0 window Demo",
+      "\t1 text Banner",
+      "\t2 text RowA",
+      "\t3 text RowB",
+      "\t4 text RowC",
+      "\t5 text RowD",
+      "\t6 text RowE",
+      "\t7 button (disabled) Save",
+    ]
+    var shiftedModCurr = snap(windowId: 10, lines: shiftedModLines, paths: [[], [99], [0], [1], [2], [3], [4], [5]])
+    shiftedModCurr.elements[7] = SnapshotElement(index: 7, path: [5], role: "button", identifier: "save_btn", title: "Save", help: nil, frame: nil, actions: ["AXPress"])
+    let shiftedModDiff = TextRenderer.diff(previous: shiftedModPrev, current: shiftedModCurr)
+    report.check(
+      "structural diff pairs shifted modified element with ~ while omitting unchanged siblings",
+      shiftedModDiff.isDiff
+        && shiftedModDiff.text.contains("+ \t1 text Banner")
+        && shiftedModDiff.text.contains("~ \t7 button (disabled) Save")
+        && !shiftedModDiff.text.contains("RowA")
+    )
+  }
+
+  static func urlShortening(_ report: inout Report) {
+    var shortener = URLShortener(perURLLimit: 120, totalBudget: 1500)
+    let shortURL = "https://example.com/docs/intro"
+    report.equal("short URL stays unchanged", shortener.shortenURL(shortURL), shortURL)
+
+    let fragURL = "https://example.com/docs/section/guide/getting-started-with-freesky-automation#very-long-anchor-fragment-that-pushes-over-one-hundred-twenty-characters"
+    let fragShort = shortener.shortenURL(fragURL)
+    report.check("long URL with fragment drops fragment first", fragShort == "https://example.com/docs/section/guide/getting-started-with-freesky-automation" && fragShort.count <= 120)
+
+    let queryURL = "https://example.com/api/v2/resources/items/overview?token=abcdef1234567890&utm_source=very_long_tracking_source&utm_campaign=campaign_name_1234567890"
+    let queryShort = shortener.shortenURL(queryURL)
+    report.check("long URL with query drops query string", queryShort == "https://example.com/api/v2/resources/items/overview" && queryShort.count <= 120)
+
+    let deepURL = "https://cdn.example.com/org/team/project/subproject/module/submodule/components/widgets/controls/buttons/primary/final-endpoint-name-here"
+    let deepShort = shortener.shortenURL(deepURL)
+    report.check(
+      "long deep URL collapses middle segments with literal ellipsis (no percent-encoding)",
+      deepShort.count <= 120 && deepShort.contains("/…/") && !deepShort.contains("%E2%80%A6") && deepShort.hasPrefix("https://cdn.example.com/") && deepShort.hasSuffix("final-endpoint-name-here")
+    )
+
+    var proseShortener = URLShortener()
+    let prose = proseShortener.shortenText("See (\(deepURL)).")
+    report.check("shortenText preserves surrounding prose and trailing punctuation", prose.hasPrefix("See (https://cdn.example.com/") && prose.hasSuffix(")."))
+
+    var tight = URLShortener(perURLLimit: 80, totalBudget: 120)
+    let u1 = tight.shortenURL("https://alpha.example.com/a/b/c/d/e/f/g/h/item-one-name-padded-to-fill-budget")
+    let u2 = tight.shortenURL("https://beta.example.com/one/two/three/four/five/six/item-two-over-budget-long")
+    let u3 = tight.shortenURL("https://gamma.example.com/one/two/three/four/five/six/item-three-after-budget-exhausted")
+    report.check("total budget compacts subsequent URLs aggressively once exhausted", u1.count <= 80 && u2.count <= 80 && u3.count <= 48 && tight.usedChars > 0)
+
+    let linkNode = node("link", title: deepURL, path: [0])
+    let renderedLine = TextRenderer.line(linkNode, index: 1, depth: 1)
+    report.check("TextRenderer.line compacts long URLs in labels", renderedLine.contains("/…/") && !renderedLine.contains("%E2%80%A6"))
+  }
+
+  static func extrasRendering(_ report: inout Report) {
+    let menu = node("menu", title: "Presets", path: [], frame: CGRect(x: 420, y: 120, width: 160, height: 90), children: [
+      node("menuitem", title: "Default", path: [0], frame: CGRect(x: 420, y: 120, width: 160, height: 30), actions: ["AXPress"]),
+      node("menuitem", title: "Dark", path: [1], frame: CGRect(x: 420, y: 150, width: 160, height: 30), actions: ["AXPress"]),
+    ])
+    let popover = node("popover", title: "Info", path: [], frame: CGRect(x: 440, y: 20, width: 120, height: 60), children: [
+      node("button", title: "Dismiss", path: [0], frame: CGRect(x: 450, y: 30, width: 80, height: 24), actions: ["AXPress"]),
+    ])
+    let rendered = TextRenderer.render(root: sampleTree, extras: [menu, popover], limits: LimitsConfig())
+    let menuEl = rendered.elements.first { $0.role == "menu" && $0.title == "Presets" }
+    let darkEl = rendered.elements.first { $0.role == "menuitem" && $0.title == "Dark" }
+    let dismissEl = rendered.elements.first { $0.role == "button" && $0.title == "Dismiss" }
+    report.check(
+      "render(root:extras:limits:) appends open menus and popovers with negative-prefixed paths",
+      menuEl?.path == [-1] && darkEl?.path == [-1, 1] && dismissEl?.path == [-2, 0]
+    )
+    report.check(
+      "extra elements appear in rendered lines with valid element indices",
+      rendered.lines.contains { $0.contains("menuitem Dark") } && rendered.lines.contains { $0.contains("button Dismiss") }
+    )
+
+    // Snapshot.shownPart must not clip extra menu/popover elements (negative first path component) to windowFrame.
+    let snap = Snapshot(app: "Demo", bundleIdentifier: nil, pid: 42, windowId: 7, windowFrame: Rect(x: 0, y: 0, width: 400, height: 300))
+    var extraItem = AxNode()
+    extraItem.path = [-1, 1]
+    extraItem.frame = CGRect(x: 420, y: 150, width: 160, height: 30)
+    report.equal("shownPart preserves extra menu/popover bounds outside parent window", snap.shownPart(of: extraItem), extraItem.frame)
   }
 
   static func budget(_ report: inout Report) {
@@ -346,6 +484,30 @@ extension SelfTest {
     let namedNotice = try? SynthesizedEvent.appActivated(window: window)
     report.equal("a notice that names a window carries Control and Option", namedNotice?.flags.intersection(modifiers), [.maskControl, .maskAlternate])
     report.equal("a notice names its window", namedNotice?.getIntegerValueField(SynthesizedEvent.field(51)), 7)
+
+    // SynthesizedEvent cross-process magicUserData tagging & isOwnEvent detection.
+    let scrollEvent = SynthesizedEvent.scroll(at: CGPoint(x: 340, y: 640), vertical: -3, horizontal: 0, window: window)
+    let returnedNotice = try? SynthesizedEvent.keyFocusReturned()
+    let taggedSamples: [CGEvent] = SynthesizedEvent.keys([a, capitalA]).events
+      + [down]
+      + [scrollEvent, activated, deactivated, namedNotice, returnedNotice].compactMap { $0 }
+    report.check(
+      "every synthesized event carries magicUserData and passes isOwnEvent",
+      !taggedSamples.isEmpty && taggedSamples.allSatisfy {
+        $0.getIntegerValueField(.eventSourceUserData) == SynthesizedEvent.magicUserData && SynthesizedEvent.isOwnEvent($0)
+      }
+    )
+    if let foreign = CGEvent(source: nil), let crossProcess = CGEvent(source: nil) {
+      foreign.setIntegerValueField(SynthesizedEvent.field(41), value: Int64(getpid()) + 99999)
+      report.check("an untagged event from another PID is not recognized as own event", !SynthesizedEvent.isOwnEvent(foreign))
+      foreign.setIntegerValueField(SynthesizedEvent.field(41), value: Int64(getpid()))
+      report.check("an untagged event from this PID is recognized as own event", SynthesizedEvent.isOwnEvent(foreign))
+      crossProcess.setIntegerValueField(SynthesizedEvent.field(41), value: Int64(getpid()) + 99999)
+      SynthesizedEvent.tag(crossProcess)
+      report.check("SynthesizedEvent.tag stamps magicUserData for cross-process detection", SynthesizedEvent.isOwnEvent(crossProcess))
+    } else {
+      report.check("CGEvent(source: nil) succeeds for isOwnEvent check", false)
+    }
   }
 
   static func matching(_ report: inout Report) {
@@ -762,7 +924,7 @@ extension SelfTest {
       do { return .success(try Pointer.target(facts)) } catch let miss as Pointer.Miss { return .failure(miss) } catch { return .failure(.nothing) }
     }
     report.equal("the app's own window, in front, with nothing of another process there", decided(facts(wideElement: true)), .success(own))
-    report.equal("the same window with another window drawn over the point", decided(facts(frontmost: false)), .failure(.covered))
+    report.equal("the same window with an AX element at the point, even when occluded behind another window", decided(facts(frontmost: false)), .success(own))
     report.equal("content the app's tree shows as served by another process", decided(facts(served: served)), .success(served))
     report.equal("even where another window is drawn over it", decided(facts(served: served, frontmost: false)), .success(served))
     report.equal("no element at the point and another window over it", decided(facts(element: false, frontmost: false)), .failure(.covered))
@@ -786,8 +948,61 @@ extension SelfTest {
       Pointer.window(for: served, hostedIn: sheet, owned: [(id: 14888, frame: CGRect(x: 260, y: 710, width: 350, height: 165))]), 14888
     )
     report.equal("and the hosting window when that process has none of these bounds", Pointer.window(for: served, hostedIn: sheet, owned: [(id: 14885, frame: .zero)]), served.window)
-    report.equal("in front with nothing on the whole screen at the point", decided(facts()), .failure(.nothing))
+    report.equal("in front with an AX element at the point targets own window even without wideElement", decided(facts()), .success(own))
+    report.equal("in front with no AX element and nothing on the whole screen at the point", decided(facts(element: false, wideElement: false)), .failure(.nothing))
     report.equal("where another process serves the window, that does not matter", decided(facts(window: Pointer.Target(pid: 9, window: 500))), .success(Pointer.Target(pid: 9, window: 500)))
+  }
+
+  static func codexOverlayAndHelpers(_ report: inout Report) {
+    // Apps.windowLayer / Apps.isWindowOnActiveSpace safe behavior.
+    report.equal("Apps.windowLayer returns 0 for window 0", Apps.windowLayer(of: 0), 0)
+    report.equal("Apps.isWindowOnActiveSpace returns false for window 0", Apps.isWindowOnActiveSpace(0), false)
+    if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+       let sample = list.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0 != 0 }),
+       let wid = (sample[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+       let expectedLayer = (sample[kCGWindowLayer as String] as? NSNumber)?.intValue
+    {
+      report.check("Apps.isWindowOnActiveSpace returns true for an on-screen window", Apps.isWindowOnActiveSpace(wid))
+      report.equal("Apps.windowLayer matches kCGWindowLayer of an on-screen window", Apps.windowLayer(of: wid), expectedLayer)
+    }
+
+    // ControlOverlay: headless calls are safe no-ops and never create any .floating (layer 3) windows.
+    let hadNSApp = (NSApp != nil)
+    ControlOverlay.shared.showCursorAction(at: CGPoint(x: 120, y: 120), kind: "click", targetWindowId: nil)
+    ControlOverlay.shared.showCursorAction(at: CGPoint(x: 120, y: 120), kind: "click", targetWindowId: 0)
+    ControlOverlay.shared.showCursorAction(at: CGPoint(x: 120, y: 120), kind: "type", targetWindowId: 12345, targetWindowLayer: 0)
+    ControlOverlay.shared.scheduleAutoHide(after: 0.1)
+    ControlOverlay.shared.hide()
+    report.check("ControlOverlay does not initialize NSApp when headless", hadNSApp || NSApp == nil)
+    let ownPid = getpid()
+    let floatingWindows = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []).filter { info in
+      (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == ownPid
+        && (info[kCGWindowLayer as String] as? NSNumber)?.intValue == Int(CGWindowLevelForKey(.floatingWindow))
+    }
+    report.equal("ControlOverlay creates zero .floating windows", floatingWindows.count, 0)
+
+    // McpServer.stateContent prepends <app_specific_instructions> and strips app_instructions from JSON header.
+    let withInstr = McpServer.stateContent([
+      "app": "com.apple.Safari",
+      "text": "0 window Safari",
+      "app_instructions": "Safari: Use super+l to navigate.",
+    ])
+    let firstText = withInstr.first?["text"] as? String ?? ""
+    let secondHeader = withInstr.count > 1 ? (withInstr[1]["text"] as? String ?? "") : ""
+    let thirdTree = withInstr.count > 2 ? (withInstr[2]["text"] as? String ?? "") : ""
+    report.check(
+      "McpServer.stateContent prepends <app_specific_instructions> block",
+      firstText == "<app_specific_instructions>\nSafari: Use super+l to navigate.\n</app_specific_instructions>"
+    )
+    report.check(
+      "McpServer.stateContent removes app_instructions from JSON header and keeps tree",
+      !secondHeader.contains("app_instructions") && secondHeader.contains("com.apple.Safari") && thirdTree == "0 window Safari"
+    )
+    let withoutInstr = McpServer.stateContent(["app": "io.freesky.demo", "text": "0 window Demo"])
+    report.check(
+      "McpServer.stateContent omits <app_specific_instructions> when absent",
+      withoutInstr.count == 2 && !(withoutInstr[0]["text"] as? String ?? "").contains("<app_specific_instructions>")
+    )
   }
 
   /// What follows telling an app it is in front, before the click that needs it: `AppFocus.settle`.

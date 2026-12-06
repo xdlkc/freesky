@@ -106,6 +106,10 @@ struct Snapshot: Codable {
       shown = shown.intersection(areaFrame.cgRect.offsetBy(dx: dx, dy: dy))
       if shown.isNull || shown.isEmpty { return nil }
     }
+    // Open menus/popovers/sheets (negative-prefixed paths) routinely extend beyond the parent window bounds.
+    if let first = element.path.first, first < 0 {
+      return shown
+    }
     let inWindow = shown.intersection(activeWindow)
     return inWindow.isNull || inWindow.isEmpty ? shown : inWindow
   }
@@ -188,26 +192,18 @@ enum Resolver {
     return element
   }
 
-  static func resolve(
-    index: Int, snapshot: Snapshot, root: AXUIElement, limits: LimitsConfig, timeout: TimeInterval = Ax.defaultWalkTimeout
-  ) throws -> (element: AXUIElement, node: AxNode, record: SnapshotElement) {
-    guard let record = snapshot.elements.first(where: { $0.index == index }) else {
-      throw stale(index, "Unknown element ID \(index) for this window; call get_app_state again and use indices from the new tree.")
-    }
-    if let element = element(at: record.path, from: root) {
-      var node = Ax.describe(element, path: record.path)
-      if Ax.signature(node) == record.signature {
-        node.actions = Ax.actions(element)
-        return (element, node, record)
-      }
-    }
-    // The tree moved. Accept exactly one element that still has the same role, identifier, title, description and help.
-    // Uniqueness is only proven by a complete search, so any budget/depth/time/truncation cutoff ends in "refresh".
+  /// Searches a list of `(rootElement, initialPath)` trees by bounded DFS for a unique element
+  /// matching `record.signature`.
+  private static func findUniqueBySignature(
+    _ record: SnapshotElement,
+    roots: [(AXUIElement, [Int])],
+    limits: LimitsConfig,
+    deadline: Date
+  ) -> (element: AXUIElement, node: AxNode)? {
     var matches: [(AXUIElement, AxNode)] = []
-    var pending: [(AXUIElement, [Int])] = [(root, [])]
+    var pending = roots
     var complete = true
     var budget = max(1, limits.maxNodes)
-    let deadline = Date().addingTimeInterval(max(0.5, timeout))
     while let (element, path) = pending.popLast(), budget > 0 {
       if Date() >= deadline {
         complete = false
@@ -222,7 +218,8 @@ enum Resolver {
           break
         }
       }
-      if path.count >= limits.maxDepth {
+      let depth = path.first.map({ $0 < 0 }) == true ? max(0, path.count - 1) : path.count
+      if depth >= limits.maxDepth {
         if (Ax.childCount(element) ?? 0) > 0 { complete = false }
         continue
       }
@@ -238,8 +235,72 @@ enum Resolver {
     }
     if complete, pending.isEmpty, matches.count == 1, var only = matches.first {
       only.1.actions = Ax.actions(only.0)
-      return (only.0, only.1, record)
+      return only
     }
+    return nil
+  }
+
+  static func resolve(
+    index: Int, snapshot: Snapshot, root: AXUIElement, limits: LimitsConfig, timeout: TimeInterval = Ax.defaultWalkTimeout
+  ) throws -> (element: AXUIElement, node: AxNode, record: SnapshotElement) {
+    guard let record = snapshot.elements.first(where: { $0.index == index }) else {
+      throw stale(index, "Unknown element ID \(index) for this window; call get_app_state again and use indices from the new tree.")
+    }
+
+    let deadline = Date().addingTimeInterval(max(0.5, timeout))
+    let isExtraPath = record.path.first.map({ $0 < 0 }) == true
+
+    // Fast path for extra menu/popover/sheet elements (path starts with `-1 - extraIndex`).
+    if isExtraPath {
+      let extraIndex = -(record.path[0] + 1)
+      let subPath = Array(record.path.dropFirst())
+      let extraRoots = Ax.openMenuAndPopoverElements(of: Ax.application(snapshot.pid), window: root)
+      if extraIndex >= 0, extraIndex < extraRoots.count,
+         let el = element(at: subPath, from: extraRoots[extraIndex])
+      {
+        var node = Ax.describe(el, path: record.path)
+        if Ax.signature(node) == record.signature {
+          node.actions = Ax.actions(el)
+          return (el, node, record)
+        }
+      }
+      if !extraRoots.isEmpty {
+        let searchRoots = extraRoots.enumerated().map { ($0.element, [-1 - $0.offset]) }
+        var extraLimits = limits
+        extraLimits.maxNodes = min(limits.maxNodes, 800)
+        extraLimits.maxDepth = min(limits.maxDepth, 16)
+        if let found = findUniqueBySignature(record, roots: searchRoots, limits: extraLimits, deadline: deadline) {
+          return (found.element, found.node, record)
+        }
+      }
+    } else if let element = element(at: record.path, from: root) {
+      var node = Ax.describe(element, path: record.path)
+      if Ax.signature(node) == record.signature {
+        node.actions = Ax.actions(element)
+        return (element, node, record)
+      }
+    }
+
+    // The tree moved. Accept exactly one element that still has the same role, identifier, title, description and help.
+    // Uniqueness is only proven by a complete search, so any budget/depth/time/truncation cutoff ends in "refresh".
+    if let found = findUniqueBySignature(record, roots: [(root, [])], limits: limits, deadline: deadline) {
+      return (found.element, found.node, record)
+    }
+
+    // If a non-extra element moved into an open menu/sheet/popover, check extras as a final fallback.
+    if !isExtraPath, Date() < deadline {
+      let extraRoots = Ax.openMenuAndPopoverElements(of: Ax.application(snapshot.pid), window: root)
+      if !extraRoots.isEmpty {
+        let searchRoots = extraRoots.enumerated().map { ($0.element, [-1 - $0.offset]) }
+        var extraLimits = limits
+        extraLimits.maxNodes = min(limits.maxNodes, 800)
+        extraLimits.maxDepth = min(limits.maxDepth, 16)
+        if let found = findUniqueBySignature(record, roots: searchRoots, limits: extraLimits, deadline: deadline) {
+          return (found.element, found.node, record)
+        }
+      }
+    }
+
     throw stale(index, "Element \(index) is no longer in this window (role \(record.role), title \(record.title ?? record.description ?? "-")); call get_app_state again.")
   }
 

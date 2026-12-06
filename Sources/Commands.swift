@@ -58,33 +58,30 @@ enum Commands {
     return Attached(app: app, selection: selection, launched: launched)
   }
 
-  /// Bounded settle wait used after actions when `wait_for_settle` is requested: polls a fast
-  /// structural fingerprint every 120ms until two consecutive reads match (up to ~0.8s), extending
-  /// up to ~2.5s while a progress/busy indicator is visible.
-  private static func waitForUIToSettle(root: AXUIElement) async {
-    let start = Date()
-    let normalLimit: TimeInterval = 0.8
-    let busyLimit: TimeInterval = 2.5
-    let stepNs: UInt64 = 120_000_000
-    var previous = Ax.quickFingerprint(of: root)
-    var stableMatches = 0
-    while true {
-      let elapsed = Date().timeIntervalSince(start)
-      if elapsed >= busyLimit { break }
-      try? await Task.sleep(nanoseconds: stepNs)
-      let current = Ax.quickFingerprint(of: root)
-      if current == previous {
-        stableMatches += 1
-      } else {
-        stableMatches = 0
-        previous = current
-      }
-      let nowElapsed = Date().timeIntervalSince(start)
-      let busy = Ax.hasBusyIndicator(in: root)
-      if !busy && stableMatches >= 1 { break }
-      if !busy && nowElapsed >= normalLimit { break }
-    }
-  }
+  private static var instructedApps: Set<String> = []
+
+  private static let appSpecificInstructions: [String: String] = [
+    "com.googlecode.iterm2":
+      "iTerm2: Settings open in a separate window (check `windows` and pass `window_id`). For popup buttons (e.g., Presets), use `perform_secondary_action` with `AXShowMenu` or click the popup button, then call `get_app_state` to inspect the open menu items and click by `element_index` (or press Space to confirm a highlighted menu item in background mode).",
+    "com.apple.Safari":
+      "Safari: Use `press_key` (`super+l`) or `set_value` on the address/search bar to navigate (browser address/search fields auto-submit by default). Web page controls live inside `AXWebArea`; use `wait_for_settle: true` after navigation.",
+    "com.google.Chrome":
+      "Chrome: Use `press_key` (`super+l`) or `set_value` on the address bar to navigate (auto-submits by default). If web content elements are missing in the background, retry `get_app_state` with `foreground: true` or `wait_for_settle: true`.",
+    "company.thebrowser.Browser":
+      "Arc: Use `press_key` (`super+l` or `super+t`) to open the command bar for navigation. Sidebar tabs and Spaces live outside `AXWebArea`; call `get_app_state` after switching tabs.",
+    "com.tinyspeck.slackmacgap":
+      "Slack: Use `press_key` (`super+k`) for Quick Switcher to jump between channels and DMs. Prefer `paste` over `type_text` for multi-line messages (Return sends the message; Shift+Return inserts a newline).",
+    "notion.id":
+      "Notion: Use `press_key` (`super+p`) for Quick Find to jump to pages. Prefer `paste` (`format: \"md\"`) for structured or multi-line content; slash commands open an inline menu navigable with Up/Down and Return.",
+    "com.apple.Music":
+      "Apple Music: Use the sidebar to switch between Library, Search, and Playlists, and `set_value` on the search field to search (auto-submits). Track rows may require double-clicking (`click_count: 2`) or pressing Return to start playback.",
+    "com.apple.iWork.Numbers":
+      "Numbers: Click a cell once to select it, then `type_text` or press Return to enter edit mode; press Tab or Return to commit and move to the next cell. Use the Format/Organize inspector tabs for styling and formulas.",
+    "com.apple.clock":
+      "Clock: Switch between World Clock, Alarms, Stopwatch, and Timer via the top toolbar tabs. For alarms and timers, set hour/minute fields directly or use the stepper buttons.",
+    "com.spotify.client":
+      "Spotify: Use `press_key` (`super+k` or `super+l`) to focus Search. If the accessibility tree is sparse in the background, retry `get_app_state` with `foreground: true`; playback controls live in the bottom Now Playing bar.",
+  ]
 
   /// Observes a window. When the app exposes no accessibility tree, the result still says what is
   /// known (the app, its windows, what accessibility answered) with a warning, so the next step
@@ -105,6 +102,13 @@ enum Commands {
       "windows": all.map(\.json),
       "launched": attached.launched,
     ]
+    if let bundleId = attached.app.bundleIdentifier,
+      !instructedApps.contains(bundleId),
+      let instructions = appSpecificInstructions[bundleId]
+    {
+      instructedApps.insert(bundleId)
+      result["app_instructions"] = instructions
+    }
     guard let target = attached.selection.target, let root = target.element else {
       result["window"] = NSNull()
       result["text"] = ""
@@ -117,12 +121,15 @@ enum Commands {
       return result
     }
     if waitForSettle && config.input.waitForSettle {
-      await waitForUIToSettle(root: root)
+      await Ax.waitForSettle(pid: attached.app.processIdentifier, root: root)
     }
     let store = SnapshotStore(directory: paths.cache)
     let previousSnapshot = store.load(bundleId: attached.app.bundleIdentifier, pid: attached.app.processIdentifier, windowId: target.id)
     let tree = Ax.walk(root: root, limits: config.limits)
-    let rendered = TextRenderer.render(root: tree, limits: config.limits)
+    let extraNodes = Ax.openMenusAndPopovers(
+      of: Ax.application(attached.app.processIdentifier), window: root, limits: config.limits
+    )
+    let rendered = TextRenderer.render(root: tree, extras: extraNodes, limits: config.limits)
     var warnings: [[String: Any]] = []
     var record: ScreenshotRecord?
     if screenshot, !Capture.preflight() {
@@ -215,8 +222,9 @@ enum Commands {
     return Context(app: app, snapshot: snapshot, window: window, root: root, windows: windows)
   }
 
-  /// Wraps every mutating action with `SessionGuard` (Esc abort + user intervention detection),
-  /// live `ActivityState` reporting for the Menu Bar, and `ControlOverlay` visual feedback.
+  /// Wraps every mutating action with `SessionGuard` (Esc abort + user intervention detection)
+  /// and live `ActivityState` reporting for the Menu Bar. Visual cursor feedback is emitted only
+  /// after action pre-checks succeed, ordered relative to the target window (never a floating border).
   private static func withActionGuard<T>(
     _ config: AppConfig, _ paths: Paths, context: Context, action: String, foreground: Bool,
     _ body: () async throws -> T
@@ -228,9 +236,6 @@ enum Commands {
       ActivityState(active: true, appName: appName, bundleId: context.app.bundleIdentifier, pid: pid, action: action),
       to: paths.activity
     )
-    if config.ui.visualIndicator {
-      ControlOverlay.shared.showWindowBorder(frame: Rect(context.window.frame), appName: appName)
-    }
     defer {
       SessionGuard.shared.endAction()
       ActivityState.clear(at: paths.activity)
@@ -241,9 +246,24 @@ enum Commands {
     return try await body()
   }
 
-  private static func showCursor(_ config: AppConfig, at point: CGPoint?, kind: String) {
+  private static func showCursor(_ config: AppConfig, at point: CGPoint?, kind: String, windowId: UInt32) {
     guard config.ui.visualIndicator, let point else { return }
-    ControlOverlay.shared.showCursorAction(at: point, kind: kind)
+    ControlOverlay.shared.showCursorAction(
+      at: point, kind: kind, targetWindowId: windowId, targetWindowLayer: Apps.windowLayer(of: windowId)
+    )
+  }
+
+  private static func containerFrame(for node: AxNode, in context: Context) -> Rect {
+    var rect = context.window.frame
+    let dx = context.window.frame.origin.x - context.snapshot.windowFrame.x
+    let dy = context.window.frame.origin.y - context.snapshot.windowFrame.y
+    for area in context.snapshot.elements
+    where area.role == "scrollarea" && node.path.count > area.path.count && node.path.starts(with: area.path) {
+      guard let areaFrame = area.frame else { continue }
+      let clipped = rect.intersection(areaFrame.cgRect.offsetBy(dx: dx, dy: dy))
+      if !clipped.isNull && !clipped.isEmpty { rect = clipped }
+    }
+    return Rect(rect)
   }
 
   private static func element(_ index: Int, _ context: Context, _ config: AppConfig) throws -> (element: AXUIElement, node: AxNode) {
@@ -252,7 +272,7 @@ enum Commands {
     return (resolved.element, resolved.node)
   }
 
-  /// Where a mouse action happens: an element's centre, or screenshot coordinates.
+  /// Where a mouse action happens: an element's hit-tested clickable point, or screenshot coordinates.
   /// When an indexed element is scrolled out of view and `config.input.autoScrollToVisible` is enabled,
   /// attempts to scroll it into view before reporting `actionFailed`.
   private static func target(_ context: Context, _ config: AppConfig, index: Int?, x: Double?, y: Double?, allowWindowCentre: Bool = false) async throws -> (point: CGPoint, element: AXUIElement?, node: AxNode?) {
@@ -263,12 +283,20 @@ enum Commands {
         ? context.snapshot.shownPart(of: found.node, windowFrame: context.window.frame)
         : nil
       if shown == nil && config.input.autoScrollToVisible {
-        if Ax.scrollToVisible(found.element) {
-          try? await Task.sleep(nanoseconds: 120_000_000)
+        let container = containerFrame(for: found.node, in: context)
+        if Ax.scrollToVisible(found.element, containerFrame: container) {
           if let updated = Ax.rect(of: found.element), updated.width > 0, updated.height > 0 {
             found.node.frame = updated
             frame = updated
             shown = context.snapshot.shownPart(of: found.node, windowFrame: context.window.frame)
+          }
+          if shown == nil {
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            if let updated = Ax.rect(of: found.element), updated.width > 0, updated.height > 0 {
+              found.node.frame = updated
+              frame = updated
+              shown = context.snapshot.shownPart(of: found.node, windowFrame: context.window.frame)
+            }
           }
         }
       }
@@ -278,8 +306,8 @@ enum Commands {
           "Element \(index) (\(found.node.role)) has no position on screen; pass x and y from the screenshot instead."
         )
       }
-      // The pointer goes to the middle of the part that shows. An element that shows nowhere, a
-      // row scrolled out of its list, would be clicked somewhere else.
+      // The pointer goes to a hit-tested clickable point inside the visible portion. An element that
+      // shows nowhere, such as a row scrolled out of its list, would be clicked somewhere else.
       guard let shown else {
         throw FreeSkyError(
           "actionFailed",
@@ -288,7 +316,10 @@ enum Commands {
           details: ["index": index]
         )
       }
-      return (CGPoint(x: shown.midX, y: shown.midY), found.element, found.node)
+      let appElement = Ax.application(context.app.processIdentifier)
+      let point = Ax.clickablePoint(for: found.element, in: appElement, clippedTo: Rect(shown))
+        ?? CGPoint(x: shown.midX, y: shown.midY)
+      return (point, found.element, found.node)
     }
     if let x, let y {
       guard x.isFinite, y.isFinite else { throw argument("x and y must be numbers: pixels in the screenshot, origin top-left.") }
@@ -351,11 +382,46 @@ enum Commands {
     return false
   }
 
+  /// Verifies that an element returned by `AXUIElementCopyElementAtPosition(AXApplication, ...)`
+  /// belongs to `windowId` (matching `_AXUIElementGetWindow`, an ancestor window matching `windowId`
+  /// or `windowRoot`, an out-of-process sheet hosted by `windowId`, or an open menu/sheet/popover
+  /// owned by `pid`).
+  private static func elementBelongsToWindow(
+    _ element: AXUIElement, windowId: UInt32, windowRoot: AXUIElement?, pid: pid_t
+  ) -> Bool {
+    let directWin = Ax.windowNumber(of: element)
+    if directWin == windowId { return true }
+    var current: AXUIElement? = element
+    var depth = 0
+    while let node = current, depth < 64 {
+      depth += 1
+      if let root = windowRoot, CFEqual(node, root) { return true }
+      if Ax.windowNumber(of: node) == windowId { return true }
+      if let role = Ax.copyAttribute(node, "AXRole").value as? String {
+        if role == "AXMenu" || role == "AXPopover" || role == "AXSheet" {
+          var elPid: pid_t = 0
+          if (AXUIElementGetPid(node, &elPid) == .success && elPid == pid) || Ax.servingProcess(node) == pid {
+            return true
+          }
+        }
+        if role == "AXWindow" { return false }
+      }
+      current = Ax.parent(of: node)
+    }
+    if directWin != nil { return false }
+    var elPid: pid_t = 0
+    return AXUIElementGetPid(element, &elPid) == .success && elPid == pid
+  }
+
   /// Whether `point` on screen lies in web content of the observed window: the element there, or one
-  /// it is in, is a web area. The hit test starts at the window that was observed, so web content of
-  /// another app drawn over the point does not count.
+  /// it is in, is a web area. Hit-tests via `AXApplication` (since `AXUIElementCopyElementAtPosition`
+  /// rejects `AXWindow` with `AXError -25201`) and verifies window ownership.
   private static func insideWebView(_ point: CGPoint, in context: Context) -> Bool {
-    var element = Ax.element(at: point, in: context.root)
+    let pid = context.app.processIdentifier
+    guard let hit = Ax.element(at: point, in: Ax.application(pid)),
+      elementBelongsToWindow(hit, windowId: context.window.id, windowRoot: context.root, pid: pid)
+    else { return false }
+    var element: AXUIElement? = hit
     var depth = 0
     while let current = element, depth < 300 {
       depth += 1
@@ -463,27 +529,48 @@ enum Commands {
     let context = try await context(config, paths, app: query)
     return try await withActionGuard(config, paths, context: context, action: "click", foreground: foreground) {
       let (point, element, node) = try await target(context, config, index: index, x: x, y: y)
-      showCursor(config, at: point, kind: "click")
       let combinedFlags = flags.union(heldFlags)
       let isMenuButton = node.map { menuButtonRoles.contains($0.role) } ?? false
-      if let element, let node, combinedFlags.isEmpty, heldSpec == nil, (duration ?? 0) <= 0, mouse == .left, count == 1, pressViaAccessibility(element, node) {
-        if !foreground && isMenuButton {
-          AppFocuses.of(context.app.processIdentifier).suppressMenuDismissal(for: 5.0)
+      let canAxPress = element != nil && node != nil
+        && combinedFlags.isEmpty && heldSpec == nil && (duration ?? 0) <= 0 && mouse == .left && count == 1
+        && node!.actions.contains(where: { $0.caseInsensitiveCompare("AXPress") == .orderedSame })
+      if canAxPress, let element, let node {
+        if foreground {
+          guard await Input.bringToFront(context.app) else {
+            throw FreeSkyError(
+              "foregroundUnavailable",
+              "macOS did not bring '\(context.app.localizedName ?? query)' to the front before clicking element \(index ?? -1)."
+            )
+          }
         }
-        var pressed: [String: Any] = ["ok": true, "method": "ax_press", "app_active": context.app.isActive]
-        if let index { pressed["element_index"] = index }
-        return pressed
+        if pressViaAccessibility(element, node) {
+          showCursor(config, at: point, kind: "click", windowId: Ax.windowNumber(of: element) ?? context.window.id)
+          if !foreground && isMenuButton {
+            let menuOwner = Ax.servingProcess(element)
+            AppFocuses.of(context.app.processIdentifier).suppressMenuDismissal(
+              for: 5.0, menuPid: menuOwner == context.app.processIdentifier ? nil : menuOwner
+            )
+          }
+          var pressed: [String: Any] = ["ok": true, "method": "ax_press", "app_active": context.app.isActive]
+          if foreground { pressed["delivered"] = "foreground" }
+          if let index { pressed["element_index"] = index }
+          return pressed
+        }
       }
       let named = element.map { (element: $0, node: node!) }
       let activation = activation(context, needed: !foreground && activates(context, element: named, at: point, flags: combinedFlags))
       let aim = foreground ? nil : try pointer(context, at: point)
+      showCursor(config, at: point, kind: "click", windowId: aim?.window.id ?? context.window.id)
       let sent = try await Input.click(
         pid: context.app.processIdentifier, at: point, button: mouse, count: count, flags: flags, foreground: foreground, app: context.app,
         window: aim?.window, activation: activation, pointerProcess: aim?.process,
         heldKey: heldKey, duration: duration
       )
       if !foreground && isMenuButton {
-        AppFocuses.of(context.app.processIdentifier).suppressMenuDismissal(for: 5.0)
+        let menuOwner = element.flatMap(Ax.servingProcess)
+        AppFocuses.of(context.app.processIdentifier).suppressMenuDismissal(
+          for: 5.0, menuPid: menuOwner == context.app.processIdentifier ? nil : menuOwner
+        )
       }
       var result = delivery(context, foreground: foreground).merging(sent) { _, new in new }
       if let index { result["element_index"] = index }
@@ -499,15 +586,16 @@ enum Commands {
     return try await withActionGuard(config, paths, context: context, action: "drag", foreground: foreground) {
       let (start, fromElement, from) = try await target(context, config, index: fromIndex, x: fromX, y: fromY)
       let end = context.snapshot.screenPoint(x: toX, y: toY, windowFrame: context.window.frame)
-      showCursor(config, at: start, kind: "drag")
       let named = fromElement.map { (element: $0, node: from!) }
       let activation = activation(context, needed: !foreground && activates(context, element: named, at: start, flags: []))
       let aim = foreground ? nil : try pointer(context, at: start)
+      let cursorWindow = aim?.window.id ?? context.window.id
+      showCursor(config, at: start, kind: "drag", windowId: cursorWindow)
       let sent = try await Input.drag(
         pid: context.app.processIdentifier, from: start, to: end, button: mouse, foreground: foreground, app: context.app,
         window: aim?.window, activation: activation, pointerProcess: aim?.process
       )
-      showCursor(config, at: end, kind: "drag")
+      showCursor(config, at: end, kind: "drag", windowId: cursorWindow)
       return delivery(context, foreground: foreground).merging(sent) { _, new in new }
     }
   }
@@ -528,8 +616,8 @@ enum Commands {
     let foreground = useForeground(requested, config)
     return try await withActionGuard(config, paths, context: context, action: "scroll", foreground: foreground) {
       let (point, _, _) = try await target(context, config, index: index, x: x, y: y, allowWindowCentre: true)
-      showCursor(config, at: point, kind: "scroll")
       let aim = foreground ? nil : try pointer(context, at: point)
+      showCursor(config, at: point, kind: "scroll", windowId: aim?.window.id ?? context.window.id)
       let sent = try await Input.scroll(
         pid: context.app.processIdentifier, at: point, direction: way, lines: distance, foreground: foreground, app: context.app,
         window: aim?.window, pointerProcess: aim?.process
@@ -548,14 +636,16 @@ enum Commands {
 
   /// Where the pointer events of an action at `point` go, as Codex's `target(forMouseEventAt:)` decides
   /// (`Pointer.target`): the window of the app at the point, and the process that serves what is there
-  /// when that is another one. A sheet and a popover are windows of their own, and an event in them
-  /// reaches them only when it names theirs. An app's own window has to be the one a click there would
-  /// reach; when it is not, nothing is sent and the error says what is over the point.
+  /// when that is another one. Hit-tests via `AXApplication` (NOT `AXWindow`, which returns AXError
+  /// -25201) and verifies that the returned element belongs to `shown` or an open menu/sheet/popover.
   private static func pointer(_ context: Context, at point: CGPoint) throws -> (window: SynthesizedEvent.Window, process: pid_t?) {
     let app = context.app.processIdentifier
     guard let shown = Apps.shownWindows(pid: app).first(where: { $0.frame.contains(point) }) else { throw missed(.outside, context, at: point) }
     let own = context.windows.first { $0.id == shown.id }?.element
-    let element = Ax.element(at: point, in: own ?? Ax.application(app))
+    let rawElement = Ax.element(at: point, in: Ax.application(app))
+    let element = rawElement.flatMap {
+      elementBelongsToWindow($0, windowId: shown.id, windowRoot: own, pid: app) ? $0 : nil
+    }
     let frontmost = Apps.windowAt(point: point) == shown.id
     let wide = frontmost ? Ax.element(at: point) : nil
     func served(_ element: AXUIElement) -> Pointer.Target? {
@@ -656,7 +746,7 @@ enum Commands {
     return try await withActionGuard(config, paths, context: context, action: "type", foreground: foreground) {
       let prepared = try await prepareKeyboard(index, context, config, foreground: foreground)
       if let el = prepared.focused, let rect = Ax.rect(of: el), rect.width > 0, rect.height > 0 {
-        showCursor(config, at: CGPoint(x: rect.midX, y: rect.midY), kind: "type")
+        showCursor(config, at: CGPoint(x: rect.midX, y: rect.midY), kind: "type", windowId: context.window.id)
       }
       let typed = try await Input.typeText(
         pid: context.app.processIdentifier, content, foreground: foreground, app: context.app, activation: activation(context),
@@ -682,7 +772,7 @@ enum Commands {
     return try await withActionGuard(config, paths, context: context, action: "press", foreground: foreground) {
       let prepared = try await prepareKeyboard(index, context, config, foreground: foreground)
       if let el = prepared.focused, let rect = Ax.rect(of: el), rect.width > 0, rect.height > 0 {
-        showCursor(config, at: CGPoint(x: rect.midX, y: rect.midY), kind: "type")
+        showCursor(config, at: CGPoint(x: rect.midX, y: rect.midY), kind: "type", windowId: context.window.id)
       }
       let pressed = try await Input.press(
         pid: context.app.processIdentifier, spec, foreground: foreground, app: context.app, activation: activation(context),
@@ -710,7 +800,7 @@ enum Commands {
     return try await withActionGuard(config, paths, context: context, action: "paste", foreground: foreground) {
       let prepared = try await prepareKeyboard(index, context, config, foreground: foreground)
       if let el = prepared.focused, let rect = Ax.rect(of: el), rect.width > 0, rect.height > 0 {
-        showCursor(config, at: CGPoint(x: rect.midX, y: rect.midY), kind: "type")
+        showCursor(config, at: CGPoint(x: rect.midX, y: rect.midY), kind: "type", windowId: context.window.id)
       }
       let pasted = try await Input.paste(
         pid: context.app.processIdentifier, content, format: normalizedFormat, foreground: foreground, app: context.app, activation: activation(context),
@@ -722,15 +812,46 @@ enum Commands {
     }
   }
 
+  private static let browserBundleIds: Set<String> = [
+    "com.apple.Safari",
+    "com.apple.SafariTechnologyPreview",
+    "com.google.Chrome",
+    "com.google.Chrome.canary",
+    "com.google.Chrome.beta",
+    "org.chromium.Chromium",
+    "company.thebrowser.Browser",
+    "company.thebrowser.dia",
+    "com.openai.atlas",
+    "com.brave.Browser",
+    "com.microsoft.edgemac",
+    "org.mozilla.firefox",
+    "com.operasoftware.Opera",
+    "com.vivaldi.Vivaldi",
+    "app.zen-browser.zen",
+  ]
+
+  private static func isSearchOrAddressField(_ node: AxNode, bundleId: String?) -> Bool {
+    if node.role == "searchfield" { return true }
+    if node.subrole?.caseInsensitiveCompare("AXSearchField") == .orderedSame { return true }
+    if let bundleId, browserBundleIds.contains(bundleId) {
+      let id = (node.identifier ?? "").lowercased()
+      if id.contains("address") || id.contains("search") || id.contains("web_browser_address_and_search_field") {
+        return true
+      }
+      let desc = (node.description ?? "").lowercased()
+      if desc.contains("address and search") || desc.contains("smart search field") {
+        return true
+      }
+    }
+    return false
+  }
+
   static func setValue(
     _ config: AppConfig, _ paths: Paths, app query: String, index: Int, value: String, submit: Bool? = nil
   ) async throws -> [String: Any] {
     let context = try await context(config, paths, app: query)
     return try await withActionGuard(config, paths, context: context, action: "set_value", foreground: false) {
       let found = try element(index, context, config)
-      if let rect = found.node.frame, rect.width > 0, rect.height > 0 {
-        showCursor(config, at: CGPoint(x: rect.midX, y: rect.midY), kind: "type")
-      }
       var settable = DarwinBoolean(false)
       guard
         AXUIElementIsAttributeSettable(found.element, kAXValueAttribute as CFString, &settable) == .success,
@@ -738,15 +859,23 @@ enum Commands {
       else {
         throw FreeSkyError("actionFailed", "Element \(index) (\(found.node.role)) does not accept a value; click it and use type_text instead.")
       }
+      if isFocused(found.element) != true {
+        _ = AXUIElementSetAttributeValue(found.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+      }
       let status = AXUIElementSetAttributeValue(found.element, kAXValueAttribute as CFString, value as CFTypeRef)
       guard status == .success else {
         throw FreeSkyError("actionFailed", "The value of element \(index) could not be set (AXError \(status.rawValue)).")
       }
+      if let rect = found.node.frame, rect.width > 0, rect.height > 0 {
+        showCursor(config, at: CGPoint(x: rect.midX, y: rect.midY), kind: "type", windowId: context.window.id)
+      }
       var result: [String: Any] = ["ok": true, "element_index": index, "value": value]
-      let shouldSubmit = (submit == true) || (found.node.role == "searchfield" && (submit ?? config.input.autosubmitSearchFields))
+      let isSearchField = isSearchOrAddressField(found.node, bundleId: context.app.bundleIdentifier)
+      let shouldSubmit = (submit == true) || (isSearchField && (submit ?? config.input.autosubmitSearchFields))
       if shouldSubmit {
+        var submitted = false
         if AXUIElementPerformAction(found.element, "AXConfirm" as CFString) == .success {
-          result["submitted"] = true
+          submitted = true
         } else {
           _ = try? focus(found.element, index: index, role: found.node.role)
           if let returnSpec = try? Keys.spec("Return") {
@@ -755,7 +884,13 @@ enum Commands {
               activation: activation(context),
               keyProcess: keyProcess(context, foreground: false, focused: found.element)
             )
-            result["submitted"] = true
+            submitted = true
+          }
+        }
+        if submitted {
+          result["submitted"] = true
+          if config.input.waitForSettle {
+            await Ax.waitForSettle(pid: context.app.processIdentifier, root: context.root)
           }
         }
       }
@@ -779,8 +914,10 @@ enum Commands {
     let context = try await context(config, paths, app: query)
     return try await withActionGuard(config, paths, context: context, action: "select_text", foreground: false) {
       let found = try element(index, context, config)
-      if let rect = found.node.frame, rect.width > 0, rect.height > 0 {
-        showCursor(config, at: CGPoint(x: rect.midX, y: rect.midY), kind: "type")
+      if config.input.autoScrollToVisible,
+        context.snapshot.shownPart(of: found.node, windowFrame: context.window.frame) == nil
+      {
+        _ = Ax.scrollToVisible(found.element, containerFrame: containerFrame(for: found.node, in: context))
       }
       // Codex makes the app believe it is in front before it selects, and leaves it so.
       let told = try await Input.believe(pid: context.app.processIdentifier, window: window(context), point: SynthesizedEvent.activationPoint(of: context.root))
@@ -823,6 +960,9 @@ enum Commands {
           "The selection could not be set (AXError \(status.rawValue)); click into the text and use shift+arrow keys instead."
         )
       }
+      if let rect = Ax.rect(of: found.element) ?? found.node.frame, rect.width > 0, rect.height > 0 {
+        showCursor(config, at: CGPoint(x: rect.midX, y: rect.midY), kind: "type", windowId: context.window.id)
+      }
       return ["ok": true, "element_index": index, "selection_type": kind, "selected": kind == "text" ? content : "", "focus": told ? "active" : "held"]
     }
   }
@@ -833,9 +973,6 @@ enum Commands {
     let context = try await context(config, paths, app: query)
     return try await withActionGuard(config, paths, context: context, action: "perform_action", foreground: false) {
       let found = try element(index, context, config)
-      if let rect = found.node.frame, rect.width > 0, rect.height > 0 {
-        showCursor(config, at: CGPoint(x: rect.midX, y: rect.midY), kind: "click")
-      }
       let expected = wanted.hasPrefix("ax") ? wanted : "ax" + wanted
       guard let name = found.node.actions.first(where: { $0.lowercased().replacingOccurrences(of: " ", with: "") == expected }) else {
         throw FreeSkyError(
@@ -848,8 +985,14 @@ enum Commands {
       guard status == .success else {
         throw FreeSkyError("actionFailed", "Action '\(name)' on element \(index) failed (AXError \(status.rawValue)).")
       }
+      if let rect = found.node.frame, rect.width > 0, rect.height > 0 {
+        showCursor(config, at: CGPoint(x: rect.midX, y: rect.midY), kind: "click", windowId: context.window.id)
+      }
       if name.caseInsensitiveCompare("AXShowMenu") == .orderedSame {
-        AppFocuses.of(context.app.processIdentifier).suppressMenuDismissal(for: 5.0)
+        let menuOwner = Ax.servingProcess(found.element)
+        AppFocuses.of(context.app.processIdentifier).suppressMenuDismissal(
+          for: 5.0, menuPid: menuOwner == context.app.processIdentifier ? nil : menuOwner
+        )
       }
       return ["ok": true, "element_index": index, "action": name]
     }

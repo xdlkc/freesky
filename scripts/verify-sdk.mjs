@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { createFreeSky, FreeSkyError, sky } from "../sdk/js/freesky.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createFreeSky, FreeSkyError } from "../sdk/js/freesky.mjs";
 
 let passed = 0;
 
@@ -14,7 +17,19 @@ function check(name, fn) {
 }
 
 async function main() {
-  const client = process.env.FREESKY_BIN ? createFreeSky({ binary: process.env.FREESKY_BIN }) : sky;
+  // Isolate FREESKY_HOME so prior cached snapshots never make the 1st get_app_state return diff: true.
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "freesky-sdk-"));
+  const configFile = path.join(scratch, "config.json");
+  fs.writeFileSync(configFile, JSON.stringify({ callers: { mode: "open" } }));
+  const env = {
+    ...process.env,
+    FREESKY_HOME: process.env.FREESKY_HOME || scratch,
+    FREESKY_CONFIG: process.env.FREESKY_CONFIG || configFile,
+  };
+  const client = createFreeSky({
+    ...(process.env.FREESKY_BIN ? { binary: process.env.FREESKY_BIN } : {}),
+    env,
+  });
   try {
     await check("target is mac", () => {
       assert.equal(client.target, "mac");
@@ -76,6 +91,7 @@ async function main() {
     });
   } finally {
     await client.close();
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
   console.log(`All ${passed} JS SDK checks passed.`);
 }

@@ -314,7 +314,7 @@ enum MenuBarApp {
 
       let overlayOn = config.ui.visualIndicator
       let overlayItem = NSMenuItem(
-        title: overlayOn ? "Visual Control Overlay: On" : "Visual Control Overlay: Off",
+        title: overlayOn ? "Target-Window Cursor Indicator: On" : "Target-Window Cursor Indicator: Off",
         action: #selector(toggleVisualOverlay),
         keyEquivalent: ""
       )

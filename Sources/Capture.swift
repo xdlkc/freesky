@@ -63,7 +63,7 @@ enum Capture {
       for extra in additionalWindows {
         guard extra.frame.width >= 1, extra.frame.height >= 1,
               let extraId = UInt32(exactly: extra.id),
-              let extraWindow = content.windows.first(where: { $0.windowID == extraId && $0.owningApplication?.processID == pid })
+              let extraWindow = content.windows.first(where: { $0.windowID == extraId })
         else { continue }
         let extraConfig = SCStreamConfiguration()
         extraConfig.width = max(1, Int((extra.frame.width * scaleX).rounded()))

@@ -340,11 +340,17 @@ enum McpServer {
     [["type": "text", "text": String(decoding: Json.render(value), as: UTF8.self)]]
   }
 
-  /// The observation as a model reads it: a short header, the accessibility text, then the screenshot.
+  /// The observation as a model reads it: optional app-specific instructions, a short header,
+  /// the accessibility text, then the screenshot.
   static func stateContent(_ result: [String: Any]) -> [[String: Any]] {
     var header = result
     let tree = header.removeValue(forKey: "text") as? String ?? ""
-    var content: [[String: Any]] = [["type": "text", "text": String(decoding: Json.render(header), as: UTF8.self)]]
+    let instructions = header.removeValue(forKey: "app_instructions") as? String
+    var content: [[String: Any]] = []
+    if let instructions, !instructions.isEmpty {
+      content.append(["type": "text", "text": "<app_specific_instructions>\n\(instructions)\n</app_specific_instructions>"])
+    }
+    content.append(["type": "text", "text": String(decoding: Json.render(header), as: UTF8.self)])
     if !tree.isEmpty { content.append(["type": "text", "text": tree]) }
     if let path = (result["screenshot"] as? [String: Any])?["path"] as? String,
       let data = FileManager.default.contents(atPath: path)
@@ -459,7 +465,7 @@ enum McpServer {
       ),
       McpTool(
         name: "get_app_state",
-        description: "Observe one window of an app: its accessibility tree as numbered text (incremental diff on subsequent calls of the same window unless disable_diff is true), "
+        description: "Observe one window of an app: its accessibility tree as numbered text (including any open popup menus, sheets, or popovers; structural diff on subsequent calls of the same window unless disable_diff is true), "
           + "a window screenshot (including attached popovers/sheets) and the app's other windows. Opens the app when it is not running. "
           + "Call it again after actions and before deciding what to do next, and use element_index values only from the latest result. "
           + "x and y in the other calls are pixels in this screenshot.",
@@ -604,7 +610,7 @@ enum McpServer {
         }
       ),
       act(
-        "set_value", "Set an element's value directly without typing, for example a text field's content. Search fields auto-submit by default unless submit is false. " + axActionResult,
+        "set_value", "Set an element's value directly without typing, for example a text field's content. Search and browser address fields auto-submit by default unless submit is false. " + axActionResult,
         properties: [
           "app": app, "element_index": index, "value": string("Value to set."),
           "submit": boolean("Submit after setting the value (for search fields, defaults to true via config.input.autosubmitSearchFields)."),
