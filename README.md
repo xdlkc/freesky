@@ -180,6 +180,25 @@ args = ["mcp"]
 - `list_apps` 默认列出所有应用（运行中排在最前，含 `display_name` 与 `is_running`，可传 `include_installed: false` 仅看运行中 App）。
 - `list_apps` 和 `get_app_state` 声明了 MCP `annotations.readOnlyHint: true`，方便支持只读自动放行的 agent 客户端免确认观察界面。
 
+### Agent Skill 与 `@oai/sky` 兼容 JS SDK
+
+仓库还自带了通用 **Agent Skill** 和零依赖的 **JavaScript SDK**（参考 Codex 的 `node_repl + @oai/sky` 模式，适合在支持代码执行的 agent 里一次性串联多步操作）：
+
+- **安装通用 Skill**（`skills/freesky/SKILL.md`，适用于 Claude Code、Codex、Cursor、Antigravity 等）：
+  ```sh
+  mkdir -p ~/.agents/skills/freesky
+  ln -sf "$(pwd)/skills/freesky/SKILL.md" ~/.agents/skills/freesky/SKILL.md
+  ```
+- **JS / TypeScript SDK**（`sdk/js/freesky.mjs` + `sdk/js/freesky.d.ts`，底层拉起 `freesky mcp`）：
+  ```js
+  import { sky } from "./sdk/js/freesky.mjs";
+
+  const apps = await sky.list_apps();
+  const state = await sky.get_app_state({ app: "com.apple.calculator" });
+  await sky.type_text({ app: "com.apple.calculator", text: "12+3=", return_state: true });
+  await sky.close();
+  ```
+
 ## 命令行（CLI）
 
 任何脚本、Shell、Python/Node agent 都可以直接调用 CLI：
@@ -273,6 +292,7 @@ freesky help | version
 ```sh
 scripts/build.sh                                      # 编译 build/FreeSky.app
 build/FreeSky.app/Contents/MacOS/freesky selftest     # 运行免权限单元测试
+node scripts/verify-sdk.mjs                           # 验证 @oai/sky 兼容 JS SDK（连接已安装 FreeSky）
 scripts/verify-e2e.sh [--as-app] [--foreground] [--allow-permission-denial] [--oracle]
 scripts/verify-hold.sh [--no-build] [--check]         # 针对 WindowServer 的防抢焦点实测（需键鼠空闲 90s）
 ```
