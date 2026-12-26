@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { pathToFileURL } from "node:url";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const SHUTDOWN_WAIT_MS = 1_500;
@@ -53,12 +54,12 @@ function makeScreenshot(meta, imageBlock) {
   const mimeType = imageBlock?.mimeType || "image/png";
   const data = typeof imageBlock?.data === "string" ? imageBlock.data : null;
   if (!info && !data) return null;
-  const url = data ? `data:${mimeType};base64,${data}` : info?.path ? `file://${info.path}` : null;
+  const url = data ? `data:${mimeType};base64,${data}` : info?.path ? pathToFileURL(info.path).href : info?.url ?? null;
   return {
     ...(info || {}),
     ...(mimeType ? { mimeType } : {}),
     ...(data ? { data } : {}),
-    ...(url ? { url } : {}),
+    url,
   };
 }
 
@@ -141,30 +142,74 @@ function stripUndefined(object) {
   return clean;
 }
 
-export function createFreeSky(options = {}) {
-  const binary = resolveBinary(options.binary);
-  const env = options.env ? { ...process.env, ...options.env } : process.env;
-  const defaultTimeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-    ? options.timeoutMs
-    : DEFAULT_TIMEOUT_MS;
-
-  let child = null;
-  let rl = null;
-  let initPromise = null;
+// The process, protocol reader, request IDs and timers must have the same lifetime.
+// A process can still drain stdout and exit after the next one has already started.
+function connect(binary, args, env, defaultTimeoutMs) {
+  const child = spawn(binary, args, { stdio: ["pipe", "pipe", "pipe"], env });
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const pending = new Map();
   let nextId = 1;
   let stderrTail = "";
-  const pending = new Map();
+  let closed = false;
+  let terminate;
+  let forceStop;
 
-  function failAllPending(error) {
+  function disconnect(error) {
+    if (closed) return;
+    closed = true;
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(error);
     }
     pending.clear();
+    rl.close();
+    if (!child.stdin.destroyed) child.stdin.end();
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      terminate = setTimeout(() => {
+        child.kill("SIGTERM");
+        forceStop = setTimeout(() => child.kill("SIGKILL"), 750);
+        forceStop.unref();
+      }, SHUTDOWN_WAIT_MS);
+      terminate.unref();
+    }
   }
 
+  const stopped = new Promise(resolve => {
+    child.once("close", (code, signal) => {
+      const reason = stderrTail.trim() || `exit=${code ?? "null"} signal=${signal ?? "null"}`;
+      disconnect(new FreeSkyError("workerUnavailable", `FreeSky MCP exited unexpectedly (${reason}).`));
+      clearTimeout(terminate);
+      clearTimeout(forceStop);
+      resolve();
+    });
+  });
+
+  function transportError(err) {
+    disconnect(new FreeSkyError("workerUnavailable", `FreeSky MCP '${binary}': ${err.message}`));
+  }
+  child.on("error", transportError);
+  child.stdin.on("error", transportError);
+  child.stderr.on("error", transportError);
+  rl.on("error", transportError);
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", chunk => { stderrTail = (stderrTail + chunk).slice(-4096); });
+
+  rl.on("line", line => {
+    const msg = tryParseJson(line);
+    const entry = pending.get(msg?.id);
+    if (!entry) return;
+    pending.delete(msg.id);
+    clearTimeout(entry.timer);
+    if (msg.error) {
+      const code = msg.error.code === -32602 ? "invalidArgument" : "internalError";
+      entry.reject(new FreeSkyError(code, msg.error.message || "JSON-RPC error", { jsonRpcCode: msg.error.code }));
+    } else {
+      entry.resolve(msg.result);
+    }
+  });
+
   function sendRaw(payload) {
-    if (!child || !child.stdin || child.stdin.destroyed) {
+    if (closed || !child.stdin.writable) {
       throw new FreeSkyError("workerUnavailable", "FreeSky MCP process is not running.");
     }
     child.stdin.write(`${JSON.stringify(payload)}\n`);
@@ -189,72 +234,43 @@ export function createFreeSky(options = {}) {
     });
   }
 
-  async function ensureStarted() {
-    if (initPromise) return initPromise;
-    initPromise = (async () => {
-      stderrTail = "";
-      const args = Array.isArray(options.args) ? options.args : ["mcp"];
-      child = spawn(binary, args, { stdio: ["pipe", "pipe", "pipe"], env });
+  const ready = request("initialize", {
+    protocolVersion: "2024-11-05",
+    capabilities: {},
+    clientInfo: { name: "freesky-sdk", version: "0.1.0" },
+  }).then(() => {
+    sendRaw({ jsonrpc: "2.0", method: "notifications/initialized" });
+  }).catch(error => {
+    disconnect(error);
+    throw error;
+  });
 
-      child.stderr.on("data", (chunk) => {
-        stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4096);
-      });
+  return {
+    ready,
+    request,
+    get closed() { return closed; },
+    close() {
+      disconnect(new FreeSkyError("workerUnavailable", "FreeSky SDK client closed."));
+      return stopped;
+    },
+  };
+}
 
-      child.on("error", (err) => {
-        const error = new FreeSkyError("workerUnavailable", `Failed to start '${binary}': ${err.message}`);
-        initPromise = null;
-        child = null;
-        failAllPending(error);
-      });
+export function createFreeSky(options = {}) {
+  const env = options.env ? { ...process.env, ...options.env } : process.env;
+  const binary = options.binary || env.FREESKY_BIN || resolveBinary();
+  const defaultTimeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : DEFAULT_TIMEOUT_MS;
 
-      child.on("exit", (code, signal) => {
-        const reason = stderrTail.trim() || `exit=${code ?? "null"} signal=${signal ?? "null"}`;
-        const error = new FreeSkyError("workerUnavailable", `FreeSky MCP exited unexpectedly (${reason}).`);
-        rl?.close();
-        rl = null;
-        child = null;
-        initPromise = null;
-        failAllPending(error);
-      });
-
-      rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-      rl.on("line", (line) => {
-        if (!line.trim()) return;
-        let msg;
-        try {
-          msg = JSON.parse(line);
-        } catch {
-          return;
-        }
-        if (msg.id === undefined || msg.id === null) return;
-        const entry = pending.get(msg.id);
-        if (!entry) return;
-        pending.delete(msg.id);
-        clearTimeout(entry.timer);
-        if (msg.error) {
-          const code = msg.error.code === -32602 ? "invalidArgument" : "internalError";
-          entry.reject(new FreeSkyError(code, msg.error.message || "JSON-RPC error", { jsonRpcCode: msg.error.code }));
-        } else {
-          entry.resolve(msg.result);
-        }
-      });
-
-      await request("initialize", {
-        protocolVersion: "2024-11-05",
-        capabilities: {},
-        clientInfo: { name: "freesky-sdk", version: "0.1.0" },
-      });
-      sendRaw({ jsonrpc: "2.0", method: "notifications/initialized" });
-    })().catch((err) => {
-      initPromise = null;
-      throw err;
-    });
-    return initPromise;
-  }
+  let connection;
+  const launchArgs = Array.isArray(options.args) ? options.args : ["mcp"];
 
   async function callTool(name, args = {}, timeoutMs = defaultTimeoutMs) {
-    await ensureStarted();
-    const result = await request("tools/call", { name, arguments: stripUndefined(args) }, timeoutMs);
+    if (!connection || connection.closed) connection = connect(binary, launchArgs, env, defaultTimeoutMs);
+    const current = connection;
+    await current.ready;
+    const result = await current.request("tools/call", { name, arguments: stripUndefined(args) }, timeoutMs);
     const blocks = Array.isArray(result?.content) ? result.content : [];
     if (result?.isError) {
       throw parseErrorFromBlocks(blocks, `Tool '${name}' failed.`);
@@ -265,7 +281,10 @@ export function createFreeSky(options = {}) {
   async function callAction(name, args = {}) {
     const blocks = await callTool(name, args);
     const first = blocks[0]?.type === "text" ? tryParseJson(blocks[0].text) : null;
-    const action = first && typeof first === "object" ? { ...first } : { ok: true };
+    if (typeof first?.ok !== "boolean") {
+      throw new FreeSkyError("internalError", `FreeSky returned no action status for '${name}'. Check app state before retrying.`);
+    }
+    const action = { ...first };
     if (blocks.length > 1) {
       const parsedState = parseStateBlocks(blocks.slice(1));
       if (parsedState?.returnStateError) {
@@ -277,47 +296,19 @@ export function createFreeSky(options = {}) {
     return action;
   }
 
-  async function close() {
-    const proc = child;
-    initPromise = null;
-    if (!proc) return;
-    failAllPending(new FreeSkyError("workerUnavailable", "FreeSky SDK client closed."));
-    try {
-      proc.stdin?.end();
-    } catch {
-      // Ignore already closed stdin.
-    }
-    await new Promise((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
-      };
-      proc.once("exit", done);
-      const timer = setTimeout(() => {
-        try {
-          proc.kill("SIGTERM");
-        } catch {
-          // Process already exited.
-        }
-        setTimeout(done, 250).unref?.();
-      }, SHUTDOWN_WAIT_MS);
-      timer.unref?.();
-    });
-  }
-
   return {
     target: "mac",
     binary,
     callTool,
-    close,
+    async close() { await connection?.close(); },
 
     async list_apps(args = {}) {
       const blocks = await callTool("list_apps", args);
       const payload = blocks[0]?.type === "text" ? tryParseJson(blocks[0].text) : null;
-      const apps = Array.isArray(payload?.apps) ? payload.apps : [];
-      return apps.map((item) => ({
+      if (!Array.isArray(payload?.apps)) {
+        throw new FreeSkyError("internalError", "FreeSky returned an invalid app list.");
+      }
+      return payload.apps.map((item) => ({
         ...item,
         id: item.id ?? item.bundle_identifier,
         displayName: item.displayName ?? item.display_name ?? item.name ?? item.id,
@@ -332,7 +323,11 @@ export function createFreeSky(options = {}) {
       }
       delete normalized.disableDiff;
       const blocks = await callTool("get_app_state", normalized);
-      return parseStateBlocks(blocks);
+      const state = parseStateBlocks(blocks);
+      if (!state || !Array.isArray(state.windows)) {
+        throw new FreeSkyError("internalError", "FreeSky returned no app state header.");
+      }
+      return state;
     },
 
     click(args) {

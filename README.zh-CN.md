@@ -308,6 +308,7 @@ flowchart LR
 ```sh
 scripts/build.sh                                      # 编译 build/FreeSky.app
 build/FreeSky.app/Contents/MacOS/freesky selftest     # 运行免权限单元测试
+node --test tests/sdk.test.mjs                        # 用本地 JSON-RPC 夹具验证 SDK，无需安装或授权
 node scripts/verify-sdk.mjs                           # 验证兼容 JS SDK（实连已安装 FreeSky）
 scripts/verify-e2e.sh [--as-app] [--foreground] [--allow-permission-denial] [--oracle]
 scripts/verify-hold.sh [--no-build] [--check]         # 防抢焦点实测（需键鼠空闲 90 秒）

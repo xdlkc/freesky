@@ -39,12 +39,12 @@ enum AppApproval {
     case .alertFirstButtonReturn:
       sessionAllowed.insert(key)
     case .alertSecondButtonReturn:
-      sessionAllowed.insert(key)
-      var updated = (try? AppConfig.load(paths)) ?? config
-      if !updated.apps.approved.contains(where: { $0.lowercased() == key }) {
-        updated.apps.approved.append(key)
+      try AppConfig.update(paths) { updated in
+        if !updated.apps.approved.contains(where: { $0.lowercased() == key }) {
+          updated.apps.approved.append(key)
+        }
       }
-      try? AppConfig.write(updated, to: paths.configFile)
+      sessionAllowed.insert(key)
     default:
       throw FreeSkyError(.appApprovalDenied, "User denied Computer Use access to \(appName).")
     }

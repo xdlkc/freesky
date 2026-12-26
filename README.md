@@ -308,6 +308,7 @@ Config lives at `~/Library/Application Support/FreeSky/config.json` (`0700` dire
 ```sh
 scripts/build.sh                                      # Build build/FreeSky.app
 build/FreeSky.app/Contents/MacOS/freesky selftest     # Permission-free unit tests
+node --test tests/sdk.test.mjs                        # Test the SDK with a local JSON-RPC fixture
 node scripts/verify-sdk.mjs                           # Verify JS SDK against installed FreeSky
 scripts/verify-e2e.sh [--as-app] [--foreground] [--allow-permission-denial] [--oracle]
 scripts/verify-hold.sh [--no-build] [--check]         # Focus-steal verification (requires 90s idle input)

@@ -124,7 +124,9 @@ enum Commands {
       await Ax.waitForSettle(pid: attached.app.processIdentifier, root: root)
     }
     let store = SnapshotStore(directory: paths.cache)
-    let previousSnapshot = store.load(bundleId: attached.app.bundleIdentifier, pid: attached.app.processIdentifier, windowId: target.id)
+    let previousSnapshot = disableDiff ? nil : store.load(
+      bundleId: attached.app.bundleIdentifier, pid: attached.app.processIdentifier, windowId: target.id
+    )
     let tree = Ax.walk(root: root, limits: config.limits)
     let extraNodes = Ax.openMenusAndPopovers(
       of: Ax.application(attached.app.processIdentifier), window: root, limits: config.limits
@@ -152,15 +154,14 @@ enum Commands {
       elements: rendered.elements, renderedLines: rendered.lines
     )
     try store.save(snapshot, key: SnapshotStore.key(bundleIdentifier: attached.app.bundleIdentifier, pid: attached.app.processIdentifier))
-    let fullText = rendered.lines.joined(separator: "\n")
     let outputText: String
     let isDiff: Bool
-    if !disableDiff, let previousSnapshot {
+    if let previousSnapshot {
       let diffed = TextRenderer.diff(previous: previousSnapshot, current: snapshot)
       outputText = diffed.text
       isDiff = diffed.isDiff
     } else {
-      outputText = fullText
+      outputText = rendered.text
       isDiff = false
     }
     result["window"] = target.json
@@ -1089,14 +1090,13 @@ enum Commands {
     guard !trimmed.isEmpty else {
       throw argument("Pass a bundle identifier (com.example.agent) or an executable path (/opt/homebrew/bin/agent).")
     }
-    var config = try AppConfig.load(paths)
-    let exists = config.callers.allow.contains { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
-    if remove {
-      config.callers.allow.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
-    } else if !exists {
-      config.callers.allow.append(trimmed)
+    let config = try AppConfig.update(paths) { current in
+      if remove {
+        current.callers.allow.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+      } else if !current.callers.allow.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+        current.callers.allow.append(trimmed)
+      }
     }
-    try AppConfig.write(config, to: paths.configFile)
     return ["ok": true, "config": paths.configFile.path, "mode": config.callers.mode, "allow": config.callers.allow]
   }
 
@@ -1106,9 +1106,7 @@ enum Commands {
     guard normalized == "open" || normalized == "allowlist" else {
       throw argument("Caller mode must be 'open' or 'allowlist', got '\(mode)'.")
     }
-    var config = try AppConfig.load(paths)
-    config.callers.mode = normalized
-    try AppConfig.write(config, to: paths.configFile)
+    let config = try AppConfig.update(paths) { $0.callers.mode = normalized }
     return ["ok": true, "config": paths.configFile.path, "mode": config.callers.mode, "allow": config.callers.allow]
   }
 
@@ -1117,9 +1115,7 @@ enum Commands {
     guard let normalized = AppsConfig.normalizeApproval(mode) else {
       throw argument("App approval mode must be 'none' or 'prompt', got '\(mode)'.")
     }
-    var config = try AppConfig.load(paths)
-    config.apps.approval = normalized
-    try AppConfig.write(config, to: paths.configFile)
+    let config = try AppConfig.update(paths) { $0.apps.approval = normalized }
     return [
       "ok": true,
       "config": paths.configFile.path,

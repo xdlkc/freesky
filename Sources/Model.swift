@@ -223,7 +223,7 @@ struct Paths {
   }
 }
 
-struct CallersConfig: Codable {
+struct CallersConfig: Codable, Equatable {
   /// `open` admits every process running as you (default, agent-agnostic); `allowlist` admits only callers whose process chain matches `allow`.
   var mode = "open"
   var allow: [String] = []
@@ -249,7 +249,7 @@ struct CallersConfig: Codable {
   }
 }
 
-struct AppsConfig: Codable {
+struct AppsConfig: Codable, Equatable {
   /// Bundle identifiers FreeSky refuses to observe or operate. A trailing `*` matches a prefix.
   var deny = AppConfig.defaultDeny
   /// When non-empty, only these apps may be used.
@@ -285,7 +285,7 @@ struct AppsConfig: Codable {
   }
 }
 
-struct LimitsConfig: Codable {
+struct LimitsConfig: Codable, Equatable {
   var maxNodes = 6000
   var maxChildren = 400
   var maxDepth = 48
@@ -311,7 +311,7 @@ struct LimitsConfig: Codable {
   }
 }
 
-struct InputConfig: Codable {
+struct InputConfig: Codable, Equatable {
   /// Allow an action to bring the app to the front when background delivery is not enough.
   var foregroundFallback = false
   /// Automatically submit search fields (`AXSearchField`) after `set_value` unless overridden.
@@ -336,7 +336,7 @@ struct InputConfig: Codable {
   }
 }
 
-struct UiConfig: Codable {
+struct UiConfig: Codable, Equatable {
   var visualIndicator = true
   var escToAbort = true
   var detectUserIntervention = true
@@ -392,7 +392,7 @@ struct ActivityState: Codable {
   }
 }
 
-struct AppConfig: Codable {
+struct AppConfig: Codable, Equatable {
   var callers = CallersConfig()
   var apps = AppsConfig()
   var limits = LimitsConfig()
@@ -441,6 +441,15 @@ struct AppConfig: Codable {
         details: ["path": file.path, "error": "\(error)"]
       )
     }
+  }
+
+  /// Do not overwrite an unreadable file with defaults or a stale copy.
+  @discardableResult
+  static func update(_ paths: Paths, _ change: (inout AppConfig) -> Void) throws -> AppConfig {
+    var config = try load(paths)
+    change(&config)
+    try write(config, to: paths.configFile)
+    return config
   }
 
   static func write(_ config: AppConfig, to file: URL) throws {

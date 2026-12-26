@@ -42,7 +42,7 @@ struct URLShortener {
 
   init(perURLLimit: Int = 120, totalBudget: Int = 1500) {
     self.perURLLimit = max(24, perURLLimit)
-    self.totalBudget = max(perURLLimit, totalBudget)
+    self.totalBudget = max(self.perURLLimit, totalBudget)
   }
 
   /// Shortens any `http://` or `https://` URLs found inside `text`.
@@ -93,17 +93,12 @@ struct URLShortener {
 
   /// Shortens a single URL according to `perURLLimit` and remaining `totalBudget`.
   mutating func shortenURL(_ raw: String) -> String {
-    let effectiveLimit: Int
-    if usedChars >= totalBudget {
-      effectiveLimit = min(perURLLimit, 48)
-    } else if usedChars + raw.count > totalBudget {
-      effectiveLimit = max(48, min(perURLLimit, totalBudget - usedChars))
-    } else {
-      effectiveLimit = perURLLimit
-    }
-
-    if raw.count <= effectiveLimit && usedChars + raw.count <= totalBudget {
-      usedChars += raw.count
+    // The total budget is soft, but a short URL must not lose its query or fragment
+    // merely because an earlier element consumed the budget.
+    let effectiveLimit = min(perURLLimit, max(48, totalBudget - usedChars))
+    let length = raw.count
+    if length <= effectiveLimit {
+      usedChars += length
       return raw
     }
 
@@ -360,14 +355,21 @@ enum TextRenderer {
     var shortener = URLShortener()
 
     func visit(_ node: AxNode, depth: Int, maxLines: Int, maxChars: Int) {
-      let index = rendered.elements.count
-      let line = TextRenderer.line(node, index: index, depth: depth, urlShortener: &shortener)
-      let extra = rendered.lines.isEmpty ? line.count : line.count + 1
-      if rendered.lines.count >= maxLines || rendered.characters + extra > maxChars {
+      guard rendered.lines.count < maxLines, rendered.characters < maxChars else {
         rendered.truncated = true
         rendered.omitted += subtreeCount(node)
         return
       }
+      let index = rendered.elements.count
+      var candidateBudget = shortener
+      let line = TextRenderer.line(node, index: index, depth: depth, urlShortener: &candidateBudget)
+      let extra = rendered.lines.isEmpty ? line.count : line.count + 1
+      if rendered.characters + extra > maxChars {
+        rendered.truncated = true
+        rendered.omitted += subtreeCount(node)
+        return
+      }
+      shortener = candidateBudget
       rendered.lines.append(line)
       rendered.characters += extra
       rendered.elements.append(SnapshotElement(
@@ -531,13 +533,15 @@ enum TextRenderer {
   /// unavailable, or the diff is at least 75% as large as the full tree.
   static func diff(previous: Snapshot, current: Snapshot) -> (text: String, isDiff: Bool) {
     let currLines = current.renderedLines ?? []
-    let fullText = currLines.joined(separator: "\n")
-    guard previous.windowId == current.windowId,
+    func fullTree() -> (String, Bool) { (currLines.joined(separator: "\n"), false) }
+    guard previous.pid == current.pid,
+          previous.bundleIdentifier == current.bundleIdentifier,
+          previous.windowId == current.windowId,
           let prevLines = previous.renderedLines,
           !prevLines.isEmpty,
           !currLines.isEmpty
     else {
-      return (fullText, false)
+      return fullTree()
     }
 
     if prevLines == currLines {
@@ -549,6 +553,10 @@ enum TextRenderer {
     let prevNorm = prevParsed.map(\.normalized)
     let currNorm = currParsed.map(\.normalized)
     let anchors = matchAnchors(prev: prevNorm, curr: currNorm)
+
+    // Every unmatched current line must produce either + or ~. If this alone
+    // triggers the fallback, skip all element pairing and diff formatting.
+    if (currLines.count - anchors.count) * 4 >= currLines.count * 3 { return fullTree() }
 
     let hasElements = previous.elements.count == prevLines.count && current.elements.count == currLines.count
     var diffLines: [String] = []
@@ -579,13 +587,13 @@ enum TextRenderer {
       var modifiedCurr = Set<Int>()
 
       if hasElements {
-        // Pass 1: exact AX path + role match (and identifier match when both specify one).
+        // Each AX path normally names one element. Retain tree order for duplicates.
+        let byPath = Dictionary(grouping: pRange, by: { previous.elements[$0].path })
         for c in cRange {
           let ce = current.elements[c]
-          if let p = pRange.first(where: { pIdx in
-            guard !matchedPrev.contains(pIdx) else { return false }
+          if let p = byPath[ce.path]?.first(where: { pIdx in
             let pe = previous.elements[pIdx]
-            guard pe.path == ce.path && pe.role == ce.role else { return false }
+            guard pe.role == ce.role, !matchedPrev.contains(pIdx) else { return false }
             if let pi = nonEmpty(pe.identifier), let ci = nonEmpty(ce.identifier), pi != ci { return false }
             return true
           }) {
@@ -593,14 +601,21 @@ enum TextRenderer {
             modifiedCurr.insert(c)
           }
         }
-        // Pass 2: same role + non-empty structural identity (identifier/title/description), even if path shifted.
-        for c in cRange where !modifiedCurr.contains(c) {
-          guard let cid = structuralIdentity(current.elements[c]) else { continue }
-          if let p = pRange.first(where: { pIdx in
-            !matchedPrev.contains(pIdx) && structuralIdentity(previous.elements[pIdx]) == cid
-          }) {
-            matchedPrev.insert(p)
-            modifiedCurr.insert(c)
+
+        // Match shifted elements once by identity. Reverse insertion lets popLast()
+        // consume repeated labels in their original order, without rescanning the hunk.
+        if modifiedCurr.count < cRange.count && matchedPrev.count < pRange.count {
+          var byIdentity: [String: [Int]] = [:]
+          for p in pRange.reversed() where !matchedPrev.contains(p) {
+            if let key = structuralIdentity(previous.elements[p]) {
+              byIdentity[key, default: []].append(p)
+            }
+          }
+          for c in cRange where !modifiedCurr.contains(c) {
+            if let key = structuralIdentity(current.elements[c]), let p = byIdentity[key]?.popLast() {
+              matchedPrev.insert(p)
+              modifiedCurr.insert(c)
+            }
           }
         }
       }
@@ -610,17 +625,16 @@ enum TextRenderer {
       let remainingPrev = pRange.filter { !matchedPrev.contains($0) }
       let remainingCurr = cRange.filter { !modifiedCurr.contains($0) }
       if !remainingPrev.isEmpty && !remainingCurr.isEmpty {
-        var usedRemPrev = Set<Int>()
-        for (offset, c) in remainingCurr.enumerated() where offset < remainingPrev.count {
-          let p = remainingPrev[offset]
-          guard !usedRemPrev.contains(p) else { continue }
-          let sameIndent = prevParsed[p].indent == currParsed[c].indent
-          let roleCompatible = !hasElements || previous.elements[p].role == current.elements[c].role
-          if sameIndent && roleCompatible {
-            usedRemPrev.insert(p)
-            matchedPrev.insert(p)
-            modifiedCurr.insert(c)
+        for (p, c) in zip(remainingPrev, remainingCurr) {
+          guard prevParsed[p].indent == currParsed[c].indent else { continue }
+          if hasElements {
+            let pe = previous.elements[p], ce = current.elements[c]
+            guard pe.role == ce.role else { continue }
+            // Different stable identifiers mean the old control was replaced.
+            if let pi = nonEmpty(pe.identifier), let ci = nonEmpty(ce.identifier), pi != ci { continue }
           }
+          matchedPrev.insert(p)
+          modifiedCurr.insert(c)
         }
       }
 
@@ -640,7 +654,7 @@ enum TextRenderer {
     }
 
     if diffLines.count * 4 >= currLines.count * 3 {
-      return (fullText, false)
+      return fullTree()
     }
 
     let header = "[diff from previous snapshot; pass disable_diff=true for full tree]"

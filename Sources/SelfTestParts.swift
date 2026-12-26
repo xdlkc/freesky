@@ -137,6 +137,20 @@ extension SelfTest {
     let winDiff = TextRenderer.diff(previous: base, current: otherWindow)
     report.check("diff falls back to full tree when window changes", !winDiff.isDiff && winDiff.text == baseLines.joined(separator: "\n"))
 
+    var restarted = base
+    restarted.pid += 1
+    let restartedDiff = TextRenderer.diff(previous: base, current: restarted)
+    report.check("reused window numbers across process restarts require a full tree",
+      !restartedDiff.isDiff && restartedDiff.text == baseLines.joined(separator: "\n"))
+
+    var prior = base
+    prior.elements[2].identifier = "old"
+    var replaced = modified
+    replaced.elements[2].identifier = "new"
+    let replacement = TextRenderer.diff(previous: prior, current: replaced)
+    report.check("different identifiers at the same path are a replacement, not an update",
+      replacement.isDiff && replacement.text.contains("+ \t2 text B2") && replacement.text.contains("- [2]"))
+
     // >= 75% changed fallback
     let mostlyChanged = snap(windowId: 10, lines: ["0 window Demo", "\t1 text X", "\t2 text Y", "\t3 text Z", "\t4 text W"])
     let fullFallback = TextRenderer.diff(previous: base, current: mostlyChanged)
@@ -207,6 +221,19 @@ extension SelfTest {
     ]
     var shiftedModCurr = snap(windowId: 10, lines: shiftedModLines, paths: [[], [99], [0], [1], [2], [3], [4], [5]])
     shiftedModCurr.elements[7] = SnapshotElement(index: 7, path: [5], role: "button", identifier: "save_btn", title: "Save", help: nil, frame: nil, actions: ["AXPress"])
+    var duplicatePrev = bigPrev
+    var duplicateCurr = bigPrev
+    for i in 1...2 {
+      duplicatePrev.elements[i].title = "Feed"
+      duplicateCurr.elements[i].path = [20 + i]
+      duplicateCurr.elements[i].title = "Feed"
+      duplicateCurr.renderedLines?[i] = "\t\(i) text new-\(i)"
+    }
+    let duplicateDiff = TextRenderer.diff(previous: duplicatePrev, current: duplicateCurr)
+    report.check("shifted duplicate identities each consume one previous element",
+      duplicateDiff.isDiff && duplicateDiff.text.contains("~ \t1 text new-1")
+        && duplicateDiff.text.contains("~ \t2 text new-2") && !duplicateDiff.text.contains("- ["))
+
     let shiftedModDiff = TextRenderer.diff(previous: shiftedModPrev, current: shiftedModCurr)
     report.check(
       "structural diff pairs shifted modified element with ~ while omitting unchanged siblings",
@@ -246,6 +273,12 @@ extension SelfTest {
     let u2 = tight.shortenURL("https://beta.example.com/one/two/three/four/five/six/item-two-over-budget-long")
     let u3 = tight.shortenURL("https://gamma.example.com/one/two/three/four/five/six/item-three-after-budget-exhausted")
     report.check("total budget compacts subsequent URLs aggressively once exhausted", u1.count <= 80 && u2.count <= 80 && u3.count <= 48 && tight.usedChars > 0)
+
+    let shortAnchor = "https://example.org/?q=7#intro"
+    report.equal("a short link retains its query and fragment after budget exhaustion", tight.shortenURL(shortAnchor), shortAnchor)
+    var strict = URLShortener(perURLLimit: 24, totalBudget: 32)
+    _ = strict.shortenURL("https://example.org/")
+    report.check("the soft budget never raises the per-URL limit", strict.shortenURL(deepURL).count <= 24)
 
     let linkNode = node("link", title: deepURL, path: [0])
     let renderedLine = TextRenderer.line(linkNode, index: 1, depth: 1)
@@ -587,6 +620,9 @@ extension SelfTest {
     } catch {
       report.equal("an invalid config is reported", (error as? FreeSkyError)?.code, "configurationInvalid")
     }
+    let saved = try? AppConfig.update(bad) { $0.ui.visualIndicator.toggle() }
+    report.check("an invalid config stays recoverable after a failed change",
+      saved == nil && (try? Data(contentsOf: bad.configFile)) == Data("{not json".utf8))
     let fresh = Paths(root: scratch.appendingPathComponent("fresh", isDirectory: true), configFile: scratch.appendingPathComponent("fresh/config.json"))
     let created: AppConfig?
     do { created = try AppConfig.load(fresh) } catch { created = nil }

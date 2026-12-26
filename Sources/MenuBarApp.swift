@@ -98,6 +98,17 @@ enum MenuBarApp {
     private var isMenuOpen = false
     private var lastRenderedActive = false
     private var lastRenderedAppLabel: String?
+    private var lastMenu: MenuState?
+
+    private struct MenuState: Equatable {
+      let activeLabel: String?
+      let accessibility: Bool
+      let screenRecording: Bool
+      let config: AppConfig?
+      let workerAlive: Bool
+      let embedded: Bool
+      let copied: Bool
+    }
 
     init(paths: Paths, startEmbeddedWorker: Bool) {
       self.paths = paths
@@ -214,7 +225,7 @@ enum MenuBarApp {
         }
         button.title = " \(target)"
         button.imagePosition = .imageLeading
-        button.toolTip = "FreeSky \(freeskyVersion) — Controlling: \(target) (Press Esc to abort)"
+        button.toolTip = "FreeSky \(freeskyVersion) — Controlling: \(target)"
       } else {
         if let image = NSImage(systemSymbolName: "cursorarrow.click.2", accessibilityDescription: "FreeSky")
           ?? NSImage(systemSymbolName: "cursorarrow", accessibilityDescription: "FreeSky")
@@ -237,8 +248,18 @@ enum MenuBarApp {
       return Bundle.main.executablePath ?? ProcessInfo.processInfo.arguments.first ?? "freesky"
     }
 
-    private func rebuildMenu(activity: ActivityState? = nil) {
-      let currentActivity = activity ?? activeActivity()
+    private func rebuildMenu(activity: ActivityState?) {
+      let alive = Worker.isSocketAlive(paths: paths)
+      if !alive { embeddedWorkerStarted = false }
+      let state = MenuState(
+        activeLabel: activity.map { nonEmpty($0.appName) ?? nonEmpty($0.bundleId) ?? "App" },
+        accessibility: AXIsProcessTrusted(), screenRecording: Capture.preflight(),
+        config: try? AppConfig.load(paths), workerAlive: alive, embedded: embeddedWorkerStarted,
+        copied: copiedNoticeUntil.map { $0 > Date() } ?? false
+      )
+      // Keep keyboard selection and VoiceOver focus stable during one-second refreshes.
+      guard state != lastMenu else { return }
+      lastMenu = state
       menu.removeAllItems()
 
       // Header + live state
@@ -246,14 +267,13 @@ enum MenuBarApp {
       header.isEnabled = false
       menu.addItem(header)
 
-      if let active = currentActivity {
-        let appLabel = nonEmpty(active.appName) ?? nonEmpty(active.bundleId) ?? "App"
+      if let appLabel = state.activeLabel {
         let stateItem = NSMenuItem(title: "● Controlling: \(appLabel)", action: nil, keyEquivalent: "")
         stateItem.isEnabled = false
         menu.addItem(stateItem)
 
         let abortItem = NSMenuItem(
-          title: "Abort Active Control (Esc)",
+          title: state.config?.ui.escToAbort == true ? "Abort Active Control (Esc)" : "Abort Active Control",
           action: #selector(abortActiveControl),
           keyEquivalent: ""
         )
@@ -269,8 +289,7 @@ enum MenuBarApp {
       menu.addItem(.separator())
 
       // Permissions
-      let axGranted = AXIsProcessTrusted()
-      let axLabel = axGranted
+      let axLabel = state.accessibility
         ? "✓ Accessibility: Granted"
         : "⚠ Accessibility: Not Granted (Click to Grant)"
       let axItem = NSMenuItem(title: axLabel, action: #selector(requestAccessibility), keyEquivalent: "")
@@ -278,8 +297,7 @@ enum MenuBarApp {
       axItem.isEnabled = true
       menu.addItem(axItem)
 
-      let srGranted = Capture.preflight()
-      let srLabel = srGranted
+      let srLabel = state.screenRecording
         ? "✓ Screen Recording: Granted"
         : "⚠ Screen Recording: Not Granted (Click to Grant)"
       let srItem = NSMenuItem(title: srLabel, action: #selector(requestScreenRecording), keyEquivalent: "")
@@ -289,9 +307,60 @@ enum MenuBarApp {
 
       menu.addItem(.separator())
 
-      // Live configuration toggles (saved immediately to config.json)
-      let config = (try? AppConfig.load(paths)) ?? AppConfig()
+      if let config = state.config {
+        addConfigurationItems(config)
+      } else {
+        let fix = NSMenuItem(title: "Cannot Read Settings — Open Config File…", action: #selector(openConfigFile), keyEquivalent: "")
+        fix.target = self
+        menu.addItem(fix)
+      }
 
+      menu.addItem(.separator())
+
+      // Background worker status
+      let workerLabel: String
+      if embeddedWorkerStarted && alive {
+        workerLabel = "Background Worker: Running (embedded)"
+      } else if alive {
+        workerLabel = "Background Worker: Running (external)"
+      } else {
+        workerLabel = "Background Worker: Stopped"
+      }
+      let workerStatus = NSMenuItem(title: workerLabel, action: nil, keyEquivalent: "")
+      workerStatus.isEnabled = false
+      menu.addItem(workerStatus)
+
+      let stopItem = NSMenuItem(title: "Stop Background Worker", action: #selector(stopWorker), keyEquivalent: "")
+      stopItem.target = self
+      stopItem.isEnabled = alive
+      menu.addItem(stopItem)
+
+      menu.addItem(.separator())
+
+      // Utilities
+      let copyItem = NSMenuItem(
+        title: state.copied ? "✓ Copied MCP Config JSON" : "Copy MCP Config JSON",
+        action: #selector(copyMcpConfig),
+        keyEquivalent: "c"
+      )
+      copyItem.target = self
+      copyItem.isEnabled = true
+      menu.addItem(copyItem)
+
+      let openConfigItem = NSMenuItem(title: "Open Config File", action: #selector(openConfigFile), keyEquivalent: "")
+      openConfigItem.target = self
+      openConfigItem.isEnabled = true
+      menu.addItem(openConfigItem)
+
+      menu.addItem(.separator())
+
+      let quitItem = NSMenuItem(title: "Quit FreeSky", action: #selector(quitApp), keyEquivalent: "q")
+      quitItem.target = self
+      quitItem.isEnabled = true
+      menu.addItem(quitItem)
+    }
+
+    private func addConfigurationItems(_ config: AppConfig) {
       let isOpen = config.callers.mode.lowercased() == "open"
       let callerTitle = isOpen
         ? "Caller Access: Open (All Agents)"
@@ -333,55 +402,6 @@ enum MenuBarApp {
       escItem.state = escOn ? .on : .off
       escItem.isEnabled = true
       menu.addItem(escItem)
-
-      menu.addItem(.separator())
-
-      // Background worker status
-      let alive = Worker.isSocketAlive(paths: paths)
-      if !alive && embeddedWorkerStarted {
-        embeddedWorkerStarted = false
-      }
-      let workerLabel: String
-      if embeddedWorkerStarted && alive {
-        workerLabel = "Background Worker: Running (embedded)"
-      } else if alive {
-        workerLabel = "Background Worker: Running (external)"
-      } else {
-        workerLabel = "Background Worker: Stopped"
-      }
-      let workerStatus = NSMenuItem(title: workerLabel, action: nil, keyEquivalent: "")
-      workerStatus.isEnabled = false
-      menu.addItem(workerStatus)
-
-      let stopItem = NSMenuItem(title: "Stop Background Worker", action: #selector(stopWorker), keyEquivalent: "")
-      stopItem.target = self
-      stopItem.isEnabled = alive
-      menu.addItem(stopItem)
-
-      menu.addItem(.separator())
-
-      // Utilities
-      let recentlyCopied = copiedNoticeUntil.map { $0 > Date() } ?? false
-      let copyItem = NSMenuItem(
-        title: recentlyCopied ? "✓ Copied MCP Config JSON" : "Copy MCP Config JSON",
-        action: #selector(copyMcpConfig),
-        keyEquivalent: "c"
-      )
-      copyItem.target = self
-      copyItem.isEnabled = true
-      menu.addItem(copyItem)
-
-      let openConfigItem = NSMenuItem(title: "Open Config File", action: #selector(openConfigFile), keyEquivalent: "")
-      openConfigItem.target = self
-      openConfigItem.isEnabled = true
-      menu.addItem(openConfigItem)
-
-      menu.addItem(.separator())
-
-      let quitItem = NSMenuItem(title: "Quit FreeSky", action: #selector(quitApp), keyEquivalent: "q")
-      quitItem.target = self
-      quitItem.isEnabled = true
-      menu.addItem(quitItem)
     }
 
     // MARK: - Actions
@@ -416,19 +436,15 @@ enum MenuBarApp {
     }
 
     @objc private func toggleAppApproval() {
-      mutateConfig { config in
+      let saved = mutateConfig { config in
         config.apps.approval = config.apps.approval.lowercased() == "prompt" ? "none" : "prompt"
       }
-      AppApproval.clearSession()
+      if saved != nil { AppApproval.clearSession() }
     }
 
     @objc private func toggleVisualOverlay() {
-      var enabled = true
-      mutateConfig { config in
-        config.ui.visualIndicator.toggle()
-        enabled = config.ui.visualIndicator
-      }
-      if !enabled {
+      let saved = mutateConfig { $0.ui.visualIndicator.toggle() }
+      if saved?.ui.visualIndicator == false {
         ControlOverlay.shared.hide()
       }
     }
@@ -439,11 +455,18 @@ enum MenuBarApp {
       }
     }
 
-    private func mutateConfig(_ update: (inout AppConfig) -> Void) {
-      var config = (try? AppConfig.load(paths)) ?? AppConfig()
-      update(&config)
-      try? AppConfig.write(config, to: paths.configFile)
-      refreshStatusAndMenu()
+    @discardableResult
+    private func mutateConfig(_ update: (inout AppConfig) -> Void) -> AppConfig? {
+      defer { refreshStatusAndMenu() }
+      do {
+        return try AppConfig.update(paths, update)
+      } catch {
+        let alert = NSAlert()
+        alert.messageText = "Could not save FreeSky settings"
+        alert.informativeText = (error as? FreeSkyError)?.message ?? error.localizedDescription
+        alert.runModal()
+        return nil
+      }
     }
 
     @objc private func stopWorker() {
@@ -471,8 +494,7 @@ enum MenuBarApp {
       let text = String(decoding: Json.render(snippet, pretty: true), as: UTF8.self)
       let pasteboard = NSPasteboard.general
       pasteboard.clearContents()
-      pasteboard.setString(text, forType: .string)
-      copiedNoticeUntil = Date().addingTimeInterval(3)
+      copiedNoticeUntil = pasteboard.setString(text, forType: .string) ? Date().addingTimeInterval(3) : nil
       refreshStatusAndMenu()
     }
 
